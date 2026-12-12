@@ -21,6 +21,19 @@ triple="$(rustc -vV | sed -n 's/^host: //p')"
 package="orbit-pi-${version}-${triple}"
 archive="dist/${package}.tar.gz"
 
+# Kylin V10 (UKUI) reads different hicolor icon sizes for the panel, start
+# menu and taskbar. Ship the full standard set; a single 256px icon is only a
+# fallback and looks blurry at the other sizes.
+icon_sizes=(16 24 32 48 64 128 256 512)
+install_icons() {
+  local dest_root="$1"
+  local size
+  for size in "${icon_sizes[@]}"; do
+    install -Dm644 "assets/icons/hicolor/${size}x${size}.png" \
+      "$dest_root/share/icons/hicolor/${size}x${size}/apps/dev.orbit.pi.png"
+  done
+}
+
 staging="$(mktemp -d)"
 trap 'rm -rf -- "$staging"' EXIT
 
@@ -28,8 +41,7 @@ cargo build --locked --release -p orbit-pi
 
 dir="$staging/$package"
 install -Dm755 target/release/orbit-pi "$dir/bin/orbit-pi"
-install -Dm644 assets/icons/icon.png \
-  "$dir/share/icons/hicolor/256x256/apps/dev.orbit.pi.png"
+install_icons "$dir"
 install -Dm644 LICENSE "$dir/share/licenses/orbit-pi/LICENSE"
 
 mkdir -p "$dir/share/applications"
@@ -63,11 +75,9 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   mkdir -p "$deb/DEBIAN" \
     "$deb/usr/bin" \
     "$deb/usr/share/applications" \
-    "$deb/usr/share/icons/hicolor/256x256/apps" \
     "$deb/usr/share/doc/orbit-pi"
   install -Dm755 target/release/orbit-pi "$deb/usr/bin/orbit-pi"
-  install -Dm644 assets/icons/icon.png \
-    "$deb/usr/share/icons/hicolor/256x256/apps/dev.orbit.pi.png"
+  install_icons "$deb/usr"
   install -Dm644 LICENSE "$deb/usr/share/doc/orbit-pi/copyright"
   install -Dm644 "$dir/share/applications/dev.orbit.pi.desktop" \
     "$deb/usr/share/applications/dev.orbit.pi.desktop"
