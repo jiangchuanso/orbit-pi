@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.26] - 2026-12-13
+
+- **Changed images show a preview in Review and the Git page.** A changed
+  PNG, JPEG, GIF, WebP, BMP or TIFF now shows its Before and After pictures
+  side by side, each with its pixel size and file size ("1280 × 800 ·
+  245.3 KB"), instead of "Binary file changed". An added or deleted image
+  shows its one side; one over 20 MB or 36 megapixels shows its size without
+  the picture, and an animated GIF shows its first frame. Pictures load in
+  the background as small thumbnails and are cached, so refreshing the diff
+  doesn't read them again, and the memory behind a picture is freed once the
+  diff no longer shows it.
+- **The computer-use live view is in the chat now (macOS).** While the agent
+  controls an app, a band above the composer shows the window live, with the
+  step and last action and **Open app**, **Stop** and **Enlarge** buttons.
+  Enlarge (or a click on the picture) fills the window with the live view
+  and its window switcher; Escape goes back. The Computer panel no longer
+  opens on the right and the top bar's monitor button is gone, so the side
+  panels stay yours. The sidebar's "Controlling …" line stays, as text only.
+- **Scrolling up while a run streams no longer jumps (#204).** Each heartbeat
+  told the transcript list that the streaming answer had grown, and until the
+  next frame the list counted that answer as 0 px tall. A wheel notch in that
+  gap measured the scroll range without it, so scrolling up snapped back to
+  the live edge and the next notch went up again. The remeasure is now applied
+  when the frame lays the list out, so a notch always moves one notch.
+- **Computer use works again on current macOS.** Every computer-use command
+  (screenshots, screen recording, app control) failed with "Computer use hit an
+  internal error": the helper treated `setActivationPolicy(.accessory)`
+  answering false as "no interactive desktop" and quit before its first reply.
+  macOS (seen on 27.2) answers false for the helper's bundle, which is already
+  an accessory app, so the helper now accepts that and only fails when its
+  policy really can't change. When it does quit at startup it says why on
+  stderr.
+- **`scripts/make-prerelease.sh`** builds a notarized, stapled pre-release for
+  testing on other Macs. It wraps `make-dmg.sh` with a preflight (a Developer ID
+  identity in the keychain and a working `NOTARY_PROFILE`, checked before the
+  build) and checks the result the way Gatekeeper will (`spctl`, stapled tickets,
+  the app and its computer-use helper signed by the same team). Output goes to
+  `dist/prerelease/<version>-pre.<date>.<commit>/` with `SHA256SUMS` and
+  `BUILD-INFO.txt`, kept out of the release workflow's `dist/*.dmg` glob.
+  Nothing is published.
+
+- **Hybrid update signatures.** The in-app updater can now require a
+  post-quantum signature beside the Ed25519 one it has always checked. A build
+  that compiles in an ML-DSA-65 public key
+  (`ORBIT_UPDATE_MLDSA_PUBLIC_KEY`) also requires the feed's
+  `orbit:mldsaSignature`, and refuses a release that omits it — so an attacker
+  cannot downgrade a release by stripping the stronger signature — while a
+  build without the key verifies exactly as before. `scripts/appcast.py` signs
+  both when `ORBIT_UPDATE_MLDSA_PRIVATE_KEY` is set and writes an
+  Ed25519-only feed otherwise. Sign with ML-DSA **before** shipping a build
+  that trusts the key. See [quantum readiness](crates/orbit-pi/docs/quantum-readiness.md).
 - **Wide transcript tables no longer hijack the wheel (#197).** A plain wheel
   scrolls the conversation. **Shift+wheel** pans a wide table sideways without
   moving the conversation; if the table cannot pan in that direction, the
@@ -3757,7 +3808,7 @@ not asked on every turn.
 - In-transcript find (⌘F) and a full-window image lightbox.
 - Native macOS app bundle, Developer-ID signed and notarizable.
 
-[Unreleased]: https://github.com/imrj05/orbit/compare/v0.2.25...HEAD
+[Unreleased]: https://github.com/imrj05/orbit/compare/v0.2.26...HEAD
 [0.0.1]: https://github.com/imrj05/orbit/releases/tag/v0.0.1
 [0.0.2]: https://github.com/imrj05/orbit/releases/tag/v0.0.2
 [0.0.3]: https://github.com/imrj05/orbit/releases/tag/v0.0.3
@@ -3803,3 +3854,4 @@ not asked on every turn.
 [0.2.23]: https://github.com/imrj05/orbit/releases/tag/v0.2.23
 [0.2.24]: https://github.com/imrj05/orbit/releases/tag/v0.2.24
 [0.2.25]: https://github.com/imrj05/orbit/releases/tag/v0.2.25
+[0.2.26]: https://github.com/imrj05/orbit/releases/tag/v0.2.26

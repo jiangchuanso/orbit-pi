@@ -42,7 +42,7 @@ slots; catalog additions/removals can reassign them):
 
 **Chat and transcript**
 
-- [Computer use on macOS](docs/computer-use.md) is bundled with Orbit and off by default: enable it in **Settings → Permissions → Computer use**, grant the macOS permissions it needs, then choose **+ → Start a computer-use task…** in a local chat to review a window, inspect or press a labeled button, or save a short silent recording. You choose the target each time. An opt-in **App control** switch in the same place lets the agent screenshot, click, type, press keys, scroll, drag and use menus in an app you approve for the chat (browsers view-only, terminals click-only), in the background, while a Computer dock shows the agent's window live with a Stop button. Two more opt-in switches add **full-screen control** (the agent uses your real mouse and keyboard on the whole display, with an always-visible badge, Stop, Esc Esc and pause when you move the mouse) and **clipboard** text access; only one chat can hold an app or the screen at a time. **Active grants** on the same page lists what every chat holds, with Revoke and Stop all, and switching a capability off ends its grants in every chat.
+- [Computer use on macOS](docs/computer-use.md) is bundled with Orbit and off by default: enable it in **Settings → Permissions → Computer use**, grant the macOS permissions it needs, then choose **+ → Start a computer-use task…** in a local chat to review a window, inspect or press a labeled button, or save a short silent recording. You choose the target each time. An opt-in **App control** switch in the same place lets the agent screenshot, click, type, press keys, scroll, drag and use menus in an app you approve for the chat (browsers view-only, terminals click-only), in the background, while a live band above the composer shows the agent's window, with Enlarge, Open app and Stop. Two more opt-in switches add **full-screen control** (the agent uses your real mouse and keyboard on the whole display, with an always-visible badge, Stop, Esc Esc and pause when you move the mouse) and **clipboard** text access; only one chat can hold an app or the screen at a time. **Active grants** on the same page lists what every chat holds, with Revoke and Stop all, and switching a capability off ends its grants in every chat.
 
 - Chat-style agent sessions — composer with model selection, thinking effort, follow-up queueing, mid-run steering, cancel, and streaming replies
 - The idle send control expands to name its action when a draft is ready; Reduce Motion shows the final state immediately.
@@ -214,6 +214,8 @@ crates/orbit-pi/      The GPUI app — window, transcript, markdown, workbench
 crates/orbit-rpc/     pi CLI RPC client (process lifecycle + JSONL protocol)
 contrib/              Bundled pi extensions (access guard, auth/quota bridges)
 scripts/make-dmg.sh   Build a signed .app + DMG (arm64 / universal)
+scripts/make-prerelease.sh  Notarized, Gatekeeper-verified pre-release build
+                      for testing on other Macs (needs NOTARY_PROFILE)
 assets/icons/         App icon (logo-icon.png source, icon.icns, icon.png)
 marketing/            Next.js landing page
 PRODUCT.md            Product definition, capabilities, constraints
