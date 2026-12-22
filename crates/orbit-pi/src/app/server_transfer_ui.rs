@@ -456,7 +456,7 @@ impl OrbitApp {
                         .text_size(TextSize::Small.px(&theme))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_secondary)
-                        .child(tr!("transfer.commits", count = plan.commits.len())),
+                        .child(crate::ui::text::number("transfer-commits", tr!("transfer.commits", count = plan.commits.len()))),
                 )
                 .when(plan.commits.is_empty(), |col| {
                     col.child(
@@ -492,7 +492,7 @@ impl OrbitApp {
                         div()
                             .text_size(TextSize::XSmall.px(&theme))
                             .text_color(theme.text_muted)
-                            .child(tr!("transfer.more_commits", count = plan.commits.len() - 8)),
+                            .child(crate::ui::text::number("more-commits", tr!("transfer.more_commits", count = plan.commits.len() - 8))),
                     )
                 }),
         );
@@ -728,7 +728,13 @@ impl OrbitApp {
             )
             .child(footer);
         crate::ui::dialog::modal_scrim(theme)
-            .child(card)
+            .child(crate::motion::enter(
+                card,
+                "server-transfer-in",
+                theme,
+                crate::theme::tokens::Motion::Layout,
+                None,
+            ))
             .into_any_element()
     }
 }

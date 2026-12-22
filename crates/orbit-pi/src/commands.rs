@@ -62,6 +62,9 @@ pub enum CommandId {
     ToggleCommandPalette,
     ToggleSearch,
     FocusSessionSearch,
+    /// Step the sidebar's attention filter through the non-empty queues, then
+    /// back to the full list. Palette-only: the rows are the pointer route.
+    CycleAttention,
     PrevTurn,
     NextTurn,
     CopyLastResponse,
@@ -81,6 +84,7 @@ pub enum CommandId {
     CloseTerminalTab,
     NextTerminalTab,
     PrevTerminalTab,
+    QuickOpen,
     ToggleProjectPanel,
     // Review pane (context: `ReviewDiffTree`)
     ReviewTreeNext,
@@ -276,7 +280,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         command(
             CommandId::NewSession,
             Session,
-            "icons/plus.svg",
+            "icons/task-edit-01.svg",
             "command_palette.new_session",
             "new session chat conversation start task",
         ),
@@ -503,6 +507,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
         shortcuts::SESSION_SEARCH,
     ),
+    command(
+        CommandId::CycleAttention,
+        Navigation,
+        "icons/eye.svg",
+        "command_palette.cycle_attention",
+        "attention needs me waiting approval question failed review unread running sessions filter queue",
+    ),
     with_chord(
         command(
             CommandId::PrevTurn,
@@ -567,7 +578,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         command(
             CommandId::OpenGit,
             Navigation,
-            "icons/git-commit.svg",
+            "icons/sidebar-git.svg",
             "command_palette.open_git",
             "git commit push branch history graph changes",
         ),
@@ -576,7 +587,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     command(
         CommandId::OpenWorktrees,
         Navigation,
-        "icons/branch.svg",
+        "icons/worktree.svg",
         "worktree.command_open",
         "worktree worktrees git branch parallel workspace create",
     ),
@@ -663,6 +674,16 @@ pub static COMMANDS: &[CommandSpec] = &[
             "previous terminal tab shell console switch cycle",
         ),
         shortcuts::PREV_TERMINAL_TAB,
+    ),
+    with_chord(
+        command(
+            CommandId::QuickOpen,
+            Panels,
+            "icons/search.svg",
+            "explorer.quick_open",
+            "quick open file finder explorer fuzzy path workspace",
+        ),
+        shortcuts::QUICK_OPEN,
     ),
     with_alt_title(
         with_chord(
@@ -823,7 +844,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         help_only(command(
             CommandId::GitTabIssues,
             Git,
-            "icons/github.svg",
+            "icons/circle-dot.svg",
             "git_panel.tab_issues",
             "git issues tab github",
         )),
@@ -1133,6 +1154,11 @@ pub static BINDINGS: &[Binding] = &[
         id: CommandId::ToggleSidebar,
     },
     Binding {
+        chord: shortcuts::QUICK_OPEN,
+        context: None,
+        id: CommandId::QuickOpen,
+    },
+    Binding {
         chord: shortcuts::PROJECT_PANEL,
         context: None,
         id: CommandId::ToggleProjectPanel,
@@ -1312,6 +1338,7 @@ fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
         CommandId::NextTerminalTab => key_binding(cx, chord, NextTerminalTab, context),
         CommandId::PrevTerminalTab => key_binding(cx, chord, PrevTerminalTab, context),
         CommandId::ToggleSidebar => key_binding(cx, chord, ToggleSidebar, context),
+        CommandId::QuickOpen => key_binding(cx, chord, crate::QuickOpen, context),
         CommandId::ToggleProjectPanel => key_binding(cx, chord, ToggleProjectPanel, context),
         CommandId::GitTabChanges => key_binding(cx, chord, GitTabChanges, context),
         CommandId::GitTabHistory => key_binding(cx, chord, GitTabHistory, context),
@@ -1345,6 +1372,7 @@ fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
         | CommandId::ChooseAccess
         | CommandId::ChooseWorkflowMode
         | CommandId::TrustWorkspace
+        | CommandId::CycleAttention
         | CommandId::ToggleSidePanel
         | CommandId::OpenMcpSettings
         | CommandId::OpenWorktrees

@@ -31,7 +31,7 @@ use std::{
 
 use base64::Engine as _;
 use gpui::{
-    anchored, deferred, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
+    anchored, deferred, div, img, point, prelude::*, px,
     relative, uniform_list, Anchor, AnchoredPositionMode, Animation, AnimationExt, AnyElement, App,
     ClickEvent, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, Image, ImageSource, IntoElement, ListAlignment,
@@ -84,7 +84,7 @@ use crate::workflow::WorkflowMode;
 use crate::workspace_mark::{self, WorkspaceMark};
 use crate::workspace_picker::{WorkspaceEntry, WorkspacePicker};
 
-const SIDEBAR_DEFAULT_W: f32 = 272.;
+const SIDEBAR_DEFAULT_W: f32 = 300.;
 // Keep the wordmark (now with its own lead past the traffic lights), the window
 // buttons and the titlebar controls clear at minimum width: 80 clearance + 12
 // lead + 60 wordmark + 8 gap + 106 controls + 6 edge pad = 272.
@@ -110,9 +110,10 @@ const CONTENT_MAX_W: f32 = 960.;
 /// Rows shown in the `/`-command and `@`-file autocomplete menu.
 const AUTOCOMPLETE_LIMIT: usize = 8;
 
-/// How long a watcher-driven `@` index rebuild waits before it starts. A save
-/// burst lands as several watcher fires; this collapses them. Our own file
-/// operations skip it, so a created file is in the menu that reveals it.
+/// How long the `@` index rests between rebuilds while its menu is open on a
+/// changing workspace. A save burst lands as several watcher fires; this
+/// collapses them. Our own file operations skip it, so a created file is in the
+/// menu that reveals it.
 const MENTION_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Attachments — images, pasted-text pills, and files, together — that may
@@ -199,6 +200,8 @@ const RENAME_FEEDBACK: Duration = Duration::from_millis(1400);
 /// resumes exactly where the stream left off.
 struct ParkedSession {
     client: PiClient,
+    /// A run can be parked before its session file reaches the sidebar index.
+    workspace: Option<PathBuf>,
     /// The app-control host paired with `client` (parking keeps its grants).
     #[cfg(target_os = "macos")]
     computer: Option<crate::computer_use::host::ComputerUseHost>,
@@ -231,6 +234,7 @@ struct ParkedSession {
     /// otherwise show nothing — and a stale restore would show messages pi
     /// already delivered. Drain keeps it current while parked.
     queue: PendingQueue,
+    queue_images: QueueImageGuard,
     /// When this session was last parked; drives idle TTL reaping.
     parked_at: Instant,
 }
@@ -264,6 +268,40 @@ struct RetryDetail {
 pub(crate) struct QueuedMessage {
     pub(crate) lane: QueueLane,
     pub(crate) index: usize,
+}
+
+/// pi's queue snapshots contain text, not images or message IDs. A rebuild
+/// cannot be lossless until pi drains the queue after accepting image sends.
+#[derive(Default)]
+struct QueueImageGuard {
+    in_flight: HashSet<String>,
+    may_have_images: bool,
+}
+
+impl QueueImageGuard {
+    fn blocks_rebuild(&self) -> bool {
+        self.may_have_images || !self.in_flight.is_empty()
+    }
+
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::Response { id, success, .. } if self.in_flight.remove(id) => {
+                self.may_have_images |= *success;
+            }
+            // Earlier empty snapshots (and even settle) may cross a newer
+            // submit. They retire acknowledged images, never in-flight IDs.
+            Event::QueueUpdate { value }
+                if ["steering", "followUp"]
+                    .iter()
+                    .all(|lane| value[*lane].as_array().is_some_and(Vec::is_empty)) =>
+            {
+                self.may_have_images = false;
+            }
+            Event::AgentSettled { .. } => self.may_have_images = false,
+            Event::ProcessExited => *self = Self::default(),
+            _ => {}
+        }
+    }
 }
 
 /// The queued message currently open in the queue bar's inline editor, with
@@ -348,7 +386,14 @@ pub(crate) enum RightDock {
 pub(crate) use crate::ui::dialog::{ModalFocus, ReturnFocus};
 
 pub struct OrbitApp {
+    /// The window and header line the traffic lights were last placed on, so
+    /// they move only when the line does.
+    #[cfg(target_os = "macos")]
+    traffic_lights_at: Option<(gpui::WindowId, gpui::Pixels)>,
     client: Option<PiClient>,
+    // New Session opens the editor before the process and RPC are ready.
+    new_task_spawn: Option<gpui::Task<()>>,
+    new_task_request: Option<String>,
     /// The app-control relay host paired with `client`: created with a local
     /// pi, moved with it into and out of `ParkedSession`, and dropped (which
     /// revokes every grant) whenever the client is dropped or replaced.
@@ -422,10 +467,7 @@ pub struct OrbitApp {
     session_watcher: Option<sessions::SessionWatcher>,
     /// Watches the active workspace so Review and the Git page refresh when
     /// files or git state change without an RPC event.
-    workspace_watcher: Option<watch::WorkspaceWatcher>,
-    /// The directory `workspace_watcher` is pointed at, so a workspace move
-    /// re-points the watch (and a failed start is not retried every tick).
-    workspace_watch_dir: Option<PathBuf>,
+    workspace_watch: watch::WorkspaceWatch,
     sidebar_list: ListState,
     sidebar_visible: bool,
     /// Whether the persisted arrangement has been pushed onto the live panels
@@ -504,6 +546,7 @@ pub struct OrbitApp {
     /// (and echoed by `clear_queue`). While the agent runs, messages sent from
     /// the composer are queued as follow-ups and shown here until delivered.
     queue: PendingQueue,
+    queue_images: QueueImageGuard,
     /// A `clear_queue` was sent as part of Escape; restore the returned text
     /// into the composer when the response arrives (docs' interactive-Esc).
     restore_queue_on_clear: bool,
@@ -578,6 +621,7 @@ pub struct OrbitApp {
     /// Logo found at a conventional path in the current workspace, shown in
     /// the new-task page's folder field; `None` keeps the folder glyph.
     workspace_logo: Option<Arc<Image>>,
+    title_logo: Option<Arc<Image>>,
     /// Status-bar branch chip: the checked-out branch and its divergence from
     /// upstream, fetched off-thread so render never shells out to git.
     branch: Option<BranchStatus>,
@@ -783,6 +827,9 @@ pub struct OrbitApp {
     /// context.
     sidebar_search: Entity<ComposerInput>,
     sidebar_query: String,
+    /// The attention queue narrowing the session list, if any (`attention.rs`).
+    /// A transient view like the search, never persisted.
+    sidebar_attention: Option<attention::AttentionQueue>,
     /// Show numbered session shortcuts while the platform modifier is held.
     sidebar_shortcut_hints: bool,
     _sidebar_search_sub: Subscription,
@@ -830,6 +877,10 @@ pub struct OrbitApp {
     /// opens): the activation observer that gates notifications, and the
     /// window-closed observer that clears that gate.
     _window_watchers: Vec<Subscription>,
+    /// Debug builds only: keeps the keystroke interceptor that stamps input
+    /// latency for the frame recorder (`perf.rs`).
+    #[cfg(debug_assertions)]
+    _perf_input: Subscription,
     /// The main window's last *settled* frame (#131): one that held still for
     /// the debounce. It is what `window.json` holds, and the only frame a
     /// zoom may take as its restore frame. `None` until a window registers.
@@ -977,6 +1028,9 @@ pub struct OrbitApp {
     /// A list was requested while one was in flight; re-run it when the
     /// current one settles.
     worktree_refresh_pending: bool,
+    /// Manual-refresh feedback: the header's arrow turns until this instant and
+    /// for as long as the read it started takes.
+    worktree_refresh_spin_until: Option<Instant>,
     /// Repository path of the in-flight worktree mutation; guards one
     /// mutating operation per repository at a time (§31).
     worktree_mutation_repo: Option<PathBuf>,
@@ -1082,6 +1136,9 @@ pub struct OrbitApp {
     /// Bumped per build. A walk that lands after a newer one started is
     /// dropped instead of overwriting fresher results.
     mention_index_generation: u64,
+    /// A walk of `mention_index_workspace` is running. A second one never
+    /// joins it: each holds its own copy of the tree.
+    mention_index_walking: bool,
     /// Throttle: no rebuild before this instant. A change that arrives inside
     /// the window still lands, on the trailing edge.
     mention_index_due: Option<Instant>,
@@ -1179,6 +1236,8 @@ pub struct OrbitApp {
     /// and may flip what the app-level chrome shows (a live send control, the
     /// attachment tray, the follow-up chips).
     _input_sub: Subscription,
+    /// Keeps the `→` completion interceptor alive (see `CompletionIntent`).
+    _autocomplete_right_sub: Subscription,
     /// The composer facts that chrome was last built from. An edit that leaves
     /// this key alone is drawn by the composer itself and needs no repaint.
     composer_chrome: composer_ops::ComposerChrome,
@@ -1247,6 +1306,9 @@ pub struct OrbitApp {
     /// and the flag that opens the message picker once it has (#166).
     pending_session_branch: Option<PathBuf>,
     session_branch_ready: bool,
+    /// The command that brings back messages a session's branch left out,
+    /// once sent to this process (see `recover_latest_branch`).
+    branch_recovery: Option<String>,
     /// The title command in flight, with the draft it may update.
     title_generation: Option<TitleGeneration>,
     /// When the last session rename committed, for the brief check beside the
@@ -1305,12 +1367,15 @@ pub struct OrbitApp {
     child_logs: HashMap<PathBuf, crate::subagent_log::ChildLog>,
     /// Whether the Git page replaces the chat area.
     git_open: bool,
+    git_sidebar_visible: bool,
     /// The full-page Git panel (tabs + commit bar).
     git_panel: Entity<GitPanel>,
     /// Whether the Usage page replaces the chat area.
     usage_open: bool,
     /// The Usage page: analytics over pi's own session store.
     usage: Entity<UsagePage>,
+    /// Today's spend for the sidebar footer, read apart from the Usage index.
+    today_spend: crate::usage::today::TodaySpend,
     /// Custom providers read from `~/.pi/agent/models.json` (cached; reloaded
     /// when the Providers page opens, on Refresh, and after a save/remove).
     custom_providers: Vec<CustomProvider>,
@@ -1476,6 +1541,8 @@ pub struct OrbitApp {
     plugin_install_project: bool,
     /// Description of the plugin operation in flight, if any.
     plugin_action: Option<String>,
+    /// Sources being updated, whose own Update buttons turn their arrows.
+    plugins_updating: Vec<String>,
     /// The outcome of the last plugin operation, shown in the page's own
     /// toolbar line instead of a corner toast.
     plugin_result: Option<String>,
@@ -2072,6 +2139,14 @@ impl OrbitApp {
             mentions::AutocompleteState::default(),
         ));
         let prompt_history = crate::composer::PromptHistory::shared();
+        // Debug builds only: the frame recorder measures keystroke-to-paint, so
+        // it needs the moment a key arrived. An app-level interceptor is the one
+        // hook that sees every keystroke before dispatch resolves it; the
+        // recorder ignores the stamp unless a capture is running. `gpui` keeps
+        // the subscription by the `true` its wrapper returns — returning false
+        // would unregister the interceptor, not consume the keystroke.
+        #[cfg(debug_assertions)]
+        let perf_input = cx.intercept_keystrokes(|_, _, _| crate::perf::note_input());
         let input = cx.new(|cx| {
             ComposerInput::new(cx)
                 .with_placeholder_key("composer.placeholder")
@@ -2287,7 +2362,6 @@ impl OrbitApp {
             )
         });
         let workspace = sessions::canonical_workspace_path(&workspace);
-        let workspace_logo = crate::workspace_logo::load(&workspace);
         let extensions = BundledExtensions::install();
         // Teach the installed pi's RPC mode the capabilities Orbit uses
         // (custom UI, quota, auth) before spawning it. Best-effort and cached
@@ -2441,6 +2515,57 @@ impl OrbitApp {
             })
         };
 
+        // → takes the highlighted `/`-command or `@`-file entry the way Tab
+        // does, and with no menu open it takes the offered next message. It
+        // cannot be a key binding: in the `Composer` context "right" already
+        // means "move the caret", and the composer's own handler cannot
+        // accept either — the ranked list lives here, and updating the
+        // composer from inside its own update would re-enter it. So the
+        // keystroke is caught before dispatch, like copy above. A completion
+        // that would change nothing is left to the caret (see
+        // `CompletionIntent`).
+        let autocomplete_right_sub = {
+            let app = cx.entity().downgrade();
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let keystroke = &event.keystroke;
+                let modifiers = keystroke.modifiers;
+                if keystroke.key != "right"
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.shift
+                    || modifiers.platform
+                {
+                    return;
+                }
+                let _ = app.update(cx, |app, cx| {
+                    let menu_open = app.autocomplete.borrow().open;
+                    if !menu_open && app.input.read(cx).visible_suggestion().is_none() {
+                        return;
+                    }
+                    // Only the main composer owns both offers; every other form
+                    // field keeps its ordinary →.
+                    let (composing, focused) = {
+                        let input = app.input.read(cx);
+                        (
+                            input.is_composing(),
+                            input.focus_handle(cx).is_focused(window),
+                        )
+                    };
+                    if composing || !focused {
+                        return;
+                    }
+                    let taken = if menu_open {
+                        app.commit_autocomplete_if_open(composer_ops::CompletionIntent::Send, cx)
+                    } else {
+                        app.accept_follow_up_suggestion(window, cx)
+                    };
+                    if taken {
+                        cx.stop_propagation();
+                    }
+                });
+            })
+        };
+
         // Find the runtime pieces we need (pi, node, git) so the setup page
         // can show install commands when something is missing. Their versions
         // load off the UI thread right after (`load_dependency_versions`).
@@ -2482,7 +2607,10 @@ impl OrbitApp {
         });
         // Full-page Git panel (Changes / History / Graph).
         let git_panel = cx.new(GitPanel::new);
-        // Usage analytics over pi's own session store.
+        // Usage analytics over pi's own session store. It is deliberately not
+        // warmed here: on a large store the scan walks every session file and
+        // keeps a parsed copy of each, growing the process while the user sits
+        // in a chat (#228). The first visit to Usage starts it.
         let usage = cx.new(UsagePage::new);
         // Right dock — the workspace file tree. A row click routes to the app,
         // which opens the Files surface; the panel stays viewer-agnostic.
@@ -2708,6 +2836,8 @@ impl OrbitApp {
         });
         let mut app = Self {
             client,
+            new_task_spawn: None,
+            new_task_request: None,
             #[cfg(target_os = "macos")]
             computer,
             #[cfg(target_os = "macos")]
@@ -2731,12 +2861,13 @@ impl OrbitApp {
             transcript: Transcript::new(),
             sessions: sessions::load_sessions(),
             session_watcher: sessions::SessionWatcher::start(),
-            workspace_watcher: None,
-            workspace_watch_dir: None,
+            workspace_watch: watch::WorkspaceWatch::default(),
             wallpaper_library: Vec::new(),
             wallpaper_library_watcher: None,
             wallpaper_library_started: false,
             wallpaper_library_generation: 0,
+            #[cfg(target_os = "macos")]
+            traffic_lights_at: None,
             sidebar_list: ListState::new(0, ListAlignment::Top, px(44.)),
             sidebar_visible: true,
             right_dock_slot: RightDock::None,
@@ -2761,6 +2892,7 @@ impl OrbitApp {
             thinking_label: "…".into(),
             busy: false,
             queue: PendingQueue::default(),
+            queue_images: QueueImageGuard::default(),
             restore_queue_on_clear: false,
             queue_replaced: false,
             queue_edit: None,
@@ -2797,7 +2929,8 @@ impl OrbitApp {
                 .then(Instant::now),
             current_title: None,
             current_workspace: Some(workspace),
-            workspace_logo,
+            workspace_logo: None,
+            title_logo: None,
             branch: None,
             branch_fetch: 0,
             git_activity: crate::git_activity::Activity::default(),
@@ -2868,6 +3001,7 @@ impl OrbitApp {
             _settings_search_sub: settings_search_sub,
             sidebar_search: sidebar_search.clone(),
             sidebar_query: String::new(),
+            sidebar_attention: None,
             sidebar_shortcut_hints: false,
             _sidebar_search_sub: sidebar_search_sub,
             layout_name,
@@ -2898,6 +3032,8 @@ impl OrbitApp {
             awaiting_review: HashMap::new(),
             activate_window_pending: false,
             _window_watchers: Vec::new(),
+            #[cfg(debug_assertions)]
+            _perf_input: perf_input,
             window_state: None,
             window_state_pending: None,
             window_state_save: None,
@@ -2956,6 +3092,7 @@ impl OrbitApp {
             worktrees_busy: false,
             worktree_fetch: 0,
             worktree_refresh_pending: false,
+            worktree_refresh_spin_until: None,
             worktree_mutation_repo: None,
             worktree_operation: None,
             worktrees_error: None,
@@ -3009,6 +3146,7 @@ impl OrbitApp {
             mention_index_workspace: None,
             mention_index_stale: false,
             mention_index_generation: 0,
+            mention_index_walking: false,
             mention_index_due: None,
             mention_rebuild_scheduled: false,
             mention_query_memo: None,
@@ -3045,6 +3183,7 @@ impl OrbitApp {
             open_in_save_task: None,
             _theme_sub: theme_sub,
             _input_sub: input_sub,
+            _autocomplete_right_sub: autocomplete_right_sub,
             composer_chrome: composer_ops::ComposerChrome::default(),
             _copy_selection_sub: copy_selection_sub,
             deps,
@@ -3073,6 +3212,7 @@ impl OrbitApp {
             pending_session_rename: None,
             pending_session_branch: None,
             session_branch_ready: false,
+            branch_recovery: None,
             title_generation: None,
             rename_saved_at: None,
             quota_popup_open: false,
@@ -3095,9 +3235,14 @@ impl OrbitApp {
             right_dock_scroll: ScrollHandle::new(),
             child_logs: HashMap::new(),
             git_open: false,
+            git_sidebar_visible: false,
             git_panel: git_panel.clone(),
             usage_open: false,
             usage: usage.clone(),
+            // Tests must not read the developer's own sessions.
+            today_spend: crate::usage::today::TodaySpend::new(
+                (!cfg!(test)).then(sessions::sessions_dir),
+            ),
             custom_providers: Vec::new(),
             custom_providers_error: None,
             provider_auth: HashMap::new(),
@@ -3179,6 +3324,7 @@ impl OrbitApp {
             plugin_source_input: plugin_source_input.clone(),
             plugin_install_project: false,
             plugin_action: None,
+            plugins_updating: Vec::new(),
             plugin_result: None,
             plugin_update_prompt: None,
             plugin_update_workspace: None,
@@ -3375,8 +3521,10 @@ impl OrbitApp {
                 });
             }));
         });
-        // Warm the store scan at launch so the page is instant when opened.
-        app.usage.update(cx, |page, cx| page.open(cx));
+        // Do not warm the usage store scan at launch: on a large session store
+        // it walks every file and keeps a parsed copy, growing the process
+        // while nobody is looking at Usage (#228). `open_usage` scans on the
+        // first visit instead.
         app.refresh_account_map();
 
         // The theme observer above only fires on a *change*; the first sync
@@ -3396,6 +3544,7 @@ impl OrbitApp {
         // is open, and every listed project gets its branch for the sidebar's
         // metadata line.
         app.refresh_branch_status(cx);
+        app.refresh_workspace_logo(cx);
         app.refresh_sidebar_branches(cx);
         // Check for a newer pi in the background; a newer release installs
         // itself through pi's own updater (see `pi_update_ui`).
@@ -3440,7 +3589,11 @@ impl OrbitApp {
             // active is the moment to re-read them. A repaint picks up the new
             // values on the next frame.
             if app.window_active {
+                let clock = crate::clock::is_24h();
                 theme::refresh_os_display_prefs();
+                if clock != crate::clock::is_24h() {
+                    app.usage.update(cx, |usage, cx| usage.relabel(cx));
+                }
                 // Issues and pull requests may have arrived while the user
                 // was elsewhere; the Git button catches up on return.
                 app.check_github_on_focus(cx);
@@ -3625,7 +3778,6 @@ impl OrbitApp {
         // share one identity (`/tmp` and `/private/tmp` are not two folders).
         let cwd = sessions::canonical_workspace_path(&cwd);
         persist_last_workspace(&cwd);
-        self.workspace_logo = crate::workspace_logo::load(&cwd);
         // A different workspace may belong to a different repository; the
         // cached worktree root (used for name/path resolution) must not leak
         // across, and an in-flight list for the previous workspace must not
@@ -3633,6 +3785,7 @@ impl OrbitApp {
         self.worktree_repo_root = None;
         self.worktree_fetch = self.worktree_fetch.wrapping_add(1);
         self.current_workspace = Some(cwd.clone());
+        self.refresh_workspace_logo(cx);
         if self.settings_open && self.settings_section == SettingsSection::GitAccounts {
             self.refresh_git_accounts_for_workspace(cx);
         }
@@ -3640,6 +3793,38 @@ impl OrbitApp {
         // `@` ranks the new tree; start the walk now rather than on the first
         // keystroke, so the menu is not briefly empty after a folder switch.
         self.invalidate_index(true, cx);
+    }
+
+    /// Find the current workspace's mark off-thread: the search walks the
+    /// project and reads its icons. The sidebar's copy stands in meanwhile, so
+    /// a listed project does not blink through the folder glyph.
+    fn refresh_workspace_logo(&mut self, cx: &mut Context<Self>) {
+        self.title_logo = None;
+        let Some(cwd) = self.current_workspace.clone() else {
+            self.workspace_logo = None;
+            return;
+        };
+        self.workspace_logo = self.sidebar_logos.get(&cwd).cloned();
+        cx.spawn(async move |this, cx| {
+            let target = cwd.clone();
+            let (logo, title_logo) = cx
+                .background_executor()
+                .spawn(async move {
+                    let logo = crate::workspace_logo::load(&cwd);
+                    let title_logo = logo.as_deref().and_then(crate::workspace_logo::title_crop);
+                    (logo, title_logo)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                // Another folder was picked while this one was searched.
+                if app.current_workspace.as_ref() == Some(&target) {
+                    app.workspace_logo = logo;
+                    app.title_logo = title_logo;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Push the workspace / session / turn context the Review pane and the
@@ -4909,7 +5094,11 @@ impl ProviderView {
 fn format_epoch_ms(ms: i64) -> String {
     use chrono::{Local, TimeZone};
     match Local.timestamp_millis_opt(ms).single() {
-        Some(datetime) => datetime.format("%b %-d %H:%M").to_string(),
+        Some(datetime) => format!(
+            "{} {}",
+            datetime.format("%b %-d"),
+            crate::clock::time(&datetime)
+        ),
         None => "—".to_string(),
     }
 }
@@ -5084,6 +5273,7 @@ enum SettingsSelect {
 // wiring. Rendering and feature-specific logic live in child modules; they
 // are descendants of `app`, so they reach private fields/methods directly.
 mod annotations;
+mod attention;
 mod ask;
 mod auth_prompt;
 mod bug_report_ui;
@@ -5177,6 +5367,8 @@ mod first_launch_tests;
 #[cfg(test)]
 mod focus_return_tests;
 #[cfg(test)]
+mod follow_up_suggestion_tests;
+#[cfg(test)]
 mod git_activity_tests;
 #[cfg(test)]
 mod git_chip_tests;
@@ -5242,6 +5434,8 @@ mod sidebar_placeholder_tests;
 mod sidebar_remove_tests;
 #[cfg(test)]
 mod sidebar_review_tests;
+#[cfg(test)]
+mod sidebar_attention_tests;
 #[cfg(test)]
 mod sidebar_search_tests;
 #[cfg(test)]

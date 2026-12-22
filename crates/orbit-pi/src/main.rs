@@ -52,6 +52,7 @@ mod branch_picker;
 mod bug_report;
 mod bundled_extensions;
 mod checkpoint;
+mod clock;
 mod command_palette;
 mod commands;
 mod commit_message;
@@ -234,6 +235,7 @@ actions!(
         SearchPrev,
         SearchClose,
         ToggleTerminal,
+        QuickOpen,
         ToggleProjectPanel,
         ToggleSidebar,
         FocusSessions,
@@ -882,6 +884,7 @@ pub(crate) fn app_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action(tr!("menu.toggle_sidebar"), ToggleSidebar),
                 MenuItem::action(tr!("menu.toggle_terminal"), ToggleTerminal),
+                MenuItem::action(tr!("explorer.quick_open"), QuickOpen),
                 MenuItem::action(tr!("explorer.toggle"), ToggleProjectPanel),
                 MenuItem::separator(),
                 MenuItem::action(tr!("menu.usage"), ToggleUsage),

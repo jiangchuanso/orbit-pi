@@ -444,7 +444,7 @@ impl OrbitApp {
         cx: &mut Context<Self>,
     ) {
         let sidebar_hidden = !super::view::sidebar_shows(
-            self.sidebar_visible,
+            self.active_sidebar_visible(),
             self.settings_open,
             window.viewport_size().width,
         );
@@ -501,7 +501,7 @@ impl OrbitApp {
                 .is_some_and(|path| crate::pins::contains(path)),
             busy: running,
             session_id: self.session_id.clone(),
-            sidebar_visible: self.sidebar_visible,
+            sidebar_visible: self.active_sidebar_visible(),
             side_panel_visible: self.sidepane.read(cx).is_open(),
             terminal_visible: self.terminal_panel.read(cx).is_open(),
             terminal_tabs: self.terminal_panel.read(cx).tab_count(),
@@ -687,6 +687,7 @@ impl OrbitApp {
             CommandId::FocusSessionSearch => {
                 self.focus_session_search(window, cx);
             }
+            CommandId::CycleAttention => self.cycle_sidebar_attention(cx),
             CommandId::ToggleSidebar => {
                 self.toggle_sidebar(window, cx);
                 cx.notify();
@@ -711,6 +712,7 @@ impl OrbitApp {
             }
             // Route through the app so opening the tree also closes Review;
             // the two docks are mutually exclusive.
+            CommandId::QuickOpen => self.on_quick_open(&crate::QuickOpen, window, cx),
             CommandId::ToggleProjectPanel => self.toggle_project_panel(cx),
             CommandId::GitTabChanges => self.on_git_tab(0, window, cx),
             CommandId::GitTabHistory => self.on_git_tab(1, window, cx),

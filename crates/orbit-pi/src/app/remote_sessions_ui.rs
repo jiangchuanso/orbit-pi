@@ -13,6 +13,7 @@
 use super::remote_ui::TaskPlace;
 use super::ssh_auth_ui::AuthThen;
 use super::*;
+use crate::motion::{follow_group, Follow};
 use crate::motion::Hover;
 use crate::remote_hosts::{self, ProbeFailure, RemoteHost};
 use crate::remote_sessions::{self, RemoteSession};
@@ -692,18 +693,15 @@ pub(super) fn render_remote_host_row(
             .child(label)
             .into_any_element()
     };
+    let loading = matches!(status, RemoteListStatus::Loading(_));
     let trailing = match status {
         RemoteListStatus::Cached => detail(
             tr!("remote_sessions.cached"),
             tr!("remote_sessions.refresh"),
             theme.text_muted,
         ),
-        RemoteListStatus::Loading(_) => spinner(
-            ElementId::Name(format!("remote-host-group-loading-{name}").into()),
-            IconSize::XSmall.px(&theme),
-            theme.text_muted,
-            theme,
-        ),
+        // The refresh button beside it turns, and stays in view, while it reads.
+        RemoteListStatus::Loading(_) => div().into_any_element(),
         RemoteListStatus::Synced(elapsed) => {
             let ms = elapsed.as_millis();
             detail(
@@ -735,19 +733,22 @@ pub(super) fn render_remote_host_row(
         .w_full()
         .pt(DynamicSpacing::Base12.px(&theme))
         .pb(DynamicSpacing::Base02.px(&theme))
-        .group("remote-host-row")
         .child(crate::motion::hover(
             div()
                 .id(ElementId::Name(id.clone().into()))
+                .group("remote-host-row")
                 .debug_selector(move || selector.clone())
                 .w_full()
-                .min_h(ButtonSize::Default.height(&theme))
-                .pl(DynamicSpacing::Base06.px(&theme))
-                .pr(DynamicSpacing::Base08.px(&theme))
+                // A project header's frame (the B layout): the sidebar's
+                // 32px row, its inset and its tile column, so a server's
+                // name and the sessions under it share the rail's text edge.
+                .min_h(ButtonSize::Large.height(&theme))
+                .pl(super::sidebar::sidebar_row_inset(&theme))
+                .pr(DynamicSpacing::Base06.px(&theme))
                 .rounded(list_item::RADIUS.px(&theme))
                 .flex()
                 .items_center()
-                .gap(DynamicSpacing::Base06.px(&theme))
+                .gap(super::sidebar::sidebar_tile_gap(&theme))
                 .cursor_pointer()
                 .border_1()
                 .border_color(theme.hairline().opacity(0.))
@@ -760,20 +761,22 @@ pub(super) fn render_remote_host_row(
                         }
                     });
                 })
-                .when(!status_only, |row| {
-                    row.child(dropdown_chevron(
-                        format!("remote-host-group-caret-{name}"),
-                        !collapsed,
-                        IconSize::XSmall.px(&theme),
-                        theme.text_muted,
-                        &theme,
-                    ))
-                })
-                .child(icon(
-                    "icons/server-stack.svg",
-                    IconSize::Small.px(&theme),
-                    theme.text_muted,
-                ))
+                // A server is not a project: its glyph stays bare and
+                // neutral, centred in a tile-wide slot so the name still
+                // lands on the text edge.
+                .child(
+                    div()
+                        .flex_none()
+                        .size(super::sidebar::sidebar_tile(&theme))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            "icons/server-stack.svg",
+                            IconSize::Medium.px(&theme),
+                            theme.text_muted,
+                        )),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -784,19 +787,21 @@ pub(super) fn render_remote_host_row(
                         .text_color(theme.text_secondary)
                         .child(crate::ui::text::EllipsizedLine::new(name.to_string())),
                 )
-                .child(
-                    IconButton::new(
+                .child({
+                    let button = IconButton::glyph(
                         ElementId::Name(format!("remote-host-refresh-{name}").into()),
-                        "icons/refresh.svg",
+                        refresh_glyph(
+                            ElementId::Name(format!("remote-host-refresh-spin-{name}").into()),
+                            ButtonSize::Compact.icon_size().px(&theme),
+                            loading,
+                            theme.text_muted,
+                            theme,
+                        ),
                     )
                     .size(ButtonSize::Compact)
                     .tip(tr!("remote_sessions.refresh"))
                     .faded(&theme, |el| {
-                        el.when(!status_only && !cursor, |el| {
-                            el.opacity(0.)
-                                .group_hover("remote-host-row", |button| button.opacity(1.))
-                        })
-                        .on_mouse_up(
+                        el.on_mouse_up(
                             MouseButton::Left,
                             move |_, _, cx| {
                                 cx.stop_propagation();
@@ -805,18 +810,37 @@ pub(super) fn render_remote_host_row(
                                 });
                             },
                         )
-                    }),
-                )
+                    });
+                    if status_only || cursor || loading {
+                        button
+                    } else {
+                        follow_group(div(), "remote-host-row", Follow::Reveal)
+                            .flex_none()
+                            .child(button)
+                            .into_any_element()
+                    }
+                })
                 .when(count > 0 && !status_only, |row| {
                     row.child(
                         div()
                             .flex_none()
                             .text_size(TextSize::XSmall.px(&theme))
                             .text_color(theme.text_muted)
-                            .child(count.to_string()),
+                            .child(crate::ui::text::number("remote-count", count.to_string())),
                     )
                 })
-                .child(trailing),
+                .child(trailing)
+                // The disclosure rides the trailing edge, as on a project
+                // header.
+                .when(!status_only, |row| {
+                    row.child(dropdown_chevron(
+                        format!("remote-host-group-caret-{name}"),
+                        !collapsed,
+                        IconSize::XSmall.px(&theme),
+                        theme.text_muted,
+                        &theme,
+                    ))
+                }),
             id,
             &theme,
             Hover::over(cursor.then_some(theme.hover_wash()), theme.hover_wash()),

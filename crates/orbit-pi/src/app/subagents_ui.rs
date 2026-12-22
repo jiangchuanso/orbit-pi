@@ -63,6 +63,7 @@ pub(super) enum SubagentAction {
     OpenPlugins,
     NavigateSettings(SettingsSection),
     CloseSettings,
+    QuickOpen,
     OpenWorktrees,
     OpenFile(PathBuf, String),
     NewSession,
@@ -281,7 +282,7 @@ impl OrbitApp {
                         },
                         &theme,
                     ))
-                    .child(section_count(group.len(), &theme)),
+                    .child(section_count(match source { Source::Builtin => "builtin", Source::User => "user" }, group.len(), &theme)),
             );
             for agent in group {
                 list = list.child(self.subagent_row(agent, theme, this.clone()));
@@ -400,6 +401,11 @@ impl OrbitApp {
             // full-window wallpaper, the palette's surface otherwise.
             .bg(theme.panel_fill(theme.surface))
             .frosted_pane(&theme.for_page())
+            // The column runs the Settings card's full height, so it owns the
+            // card's left corners: GPUI clips the card to a rectangle, and a
+            // square fill (frosted over a wallpaper) printed over the curve.
+            // Concentric with the card's outline (D31).
+            .rounded_l(crate::ui::style::surface::inspector_inner_radius(&theme))
             .border_r_1()
             .border_color(theme.hairline())
             .flex()
@@ -451,7 +457,7 @@ impl OrbitApp {
             .gap_2p5()
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.selected_wash()))
-            .when(!selected, |row| row.hover_state(&theme))
+            .lift(&theme, Lift::state(&theme).only_if(!selected))
             .on_mouse_up(MouseButton::Left, {
                 let select = name.clone();
                 move |_, _, cx| {
@@ -474,7 +480,7 @@ impl OrbitApp {
                     .justify_center()
                     .child(icon(
                         "icons/task.svg",
-                        IconSize::Small.px(&theme),
+                        IconSize::Medium.px(&theme),
                         if !enabled {
                             theme.text_disabled
                         } else if selected {
@@ -963,7 +969,7 @@ impl OrbitApp {
             } else {
                 theme.text_muted
             })
-            .child(tr!("subagents_ui.description_count", count = count));
+            .child(crate::ui::text::number("description-count", tr!("subagents_ui.description_count", count = count)));
 
         let rows = vec![
             self.subagent_field(
@@ -1142,7 +1148,7 @@ impl OrbitApp {
             .rounded(Radius::Medium.px(theme))
             .cursor_pointer()
             .when(active, |row| row.bg(theme.selected_wash()))
-            .when(!active, |row| row.hover_state(theme))
+            .lift(theme, Lift::state(theme).only_if(!active))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 let action = action.clone();
                 this.update(cx, |app, cx| app.apply_subagent_action(action, cx));
@@ -1627,7 +1633,7 @@ impl OrbitApp {
             .gap_2p5()
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.selected_wash()))
-            .when(!selected, |row| row.hover_state(&theme))
+            .lift(&theme, Lift::state(&theme).only_if(!selected))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 this.update(cx, |app, cx| {
                     app.apply_subagent_action(SubagentAction::ShowLimits, cx)
@@ -1646,7 +1652,7 @@ impl OrbitApp {
                     .justify_center()
                     .child(icon(
                         "icons/settings.svg",
-                        IconSize::Small.px(&theme),
+                        IconSize::Medium.px(&theme),
                         if selected {
                             theme.text_primary
                         } else {
@@ -2378,6 +2384,10 @@ impl OrbitApp {
                 self.close_settings_unchecked(cx);
                 self.start_github_task(cwd, prompt, window, cx);
             }
+            Some(SubagentAction::QuickOpen) => {
+                self.close_settings_unchecked(cx);
+                self.on_quick_open(&crate::QuickOpen, window, cx);
+            }
             Some(SubagentAction::CloseSettings) => {
                 self.close_settings_unchecked(cx);
                 window.focus(&self.input.read(cx).focus_handle(cx), cx);
@@ -2453,7 +2463,8 @@ impl OrbitApp {
             }
             SubagentAction::CloseSettings => self.close_settings_unchecked(cx),
             // These require the window and are resumed by confirm_subagent_discard.
-            SubagentAction::NewSession
+            SubagentAction::QuickOpen
+            | SubagentAction::NewSession
             | SubagentAction::NewSessionInWorkspace(_)
             | SubagentAction::NewGithubTask(_, _) => {}
             SubagentAction::OpenWorktrees => {
@@ -3454,6 +3465,33 @@ mod tests {
                 assert!(!app.settings_open);
                 app.run_command(crate::commands::CommandId::ManageSubagents, window, cx);
                 assert_ne!(app.subagent_editor.as_ref().unwrap().name, previous_name);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn quick_open_resumes_only_after_confirmed_discard(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+        let cx = cx.add_empty_window();
+        let app = cx.update(|_, cx| cx.new(OrbitApp::new));
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.settings_open = true;
+                app.settings_section = SettingsSection::Subagents;
+                app.start_new_subagent(cx);
+                let prompt = app.subagent_editor.as_ref().unwrap().prompt.clone();
+                prompt.update(cx, |input, cx| input.set_text("draft", cx));
+                app.on_quick_open(&crate::QuickOpen, window, cx);
+                app.apply_subagent_action(SubagentAction::CancelDiscard, cx);
+                assert!(app.settings_open);
+                assert_eq!(prompt.read(cx).text(), "draft");
+                assert!(!app.project_panel.read(cx).quick_open_focused(window, cx));
+
+                app.on_quick_open(&crate::QuickOpen, window, cx);
+                app.confirm_subagent_discard(window, cx);
+                assert!(!app.settings_open);
+                assert!(app.project_panel.read(cx).is_open());
+                assert!(app.project_panel.read(cx).quick_open_focused(window, cx));
             });
         });
     }
