@@ -251,9 +251,7 @@ fn max_h_collapses_uniform_list_in_zero_height_context(cx: &mut gpui::TestAppCon
 /// button.
 #[gpui::test]
 fn worktree_advanced_menu_opens_below_its_button(cx: &mut gpui::TestAppContext) {
-    use crate::theme::{Theme, ThemeId};
-
-    cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+    without_motion(cx);
     let cx = cx.add_empty_window();
     let app = cx.update(|_, cx| cx.new(OrbitApp::new));
     let viewport = cx.update(|window, _| window.viewport_size());
@@ -367,7 +365,7 @@ impl Render for ContextMenuProbe {
 }
 
 #[gpui::test]
-fn context_menu_shell_lays_out_on_zeds_metrics(cx: &mut gpui::TestAppContext) {
+fn context_menu_shell_lays_out_on_the_shared_metrics(cx: &mut gpui::TestAppContext) {
     use crate::theme::ThemeId;
 
     cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
@@ -395,17 +393,17 @@ fn context_menu_shell_lays_out_on_zeds_metrics(cx: &mut gpui::TestAppContext) {
         viewport.width - px(8.),
         "menu {menu:?} in {viewport:?}"
     );
-    // Entries: one Comfortable line of 14px text (23px), inset Base04 inside
+    // Entries: 28px, inset Base04 inside
     // a 1px hairline, below `List`'s Base04 top padding.
-    assert_eq!(a.size.height, px(23.));
-    assert_eq!(b.size.height, px(23.));
+    assert_eq!(a.size.height, px(28.));
+    assert_eq!(b.size.height, px(28.));
     assert_eq!(a.top() - menu.top(), px(5.));
     assert_eq!(a.left() - menu.left(), px(5.));
     assert_eq!(menu.right() - a.right(), px(5.));
-    // The separator is Zed's `ListSeparator`: 1px, Base06 above and below.
+    // The separator: 1px, Base04 above and below.
     assert_eq!(sep.size.height, px(1.));
-    assert_eq!(sep.top() - a.bottom(), px(6.));
-    assert_eq!(b.top() - sep.bottom(), px(6.));
+    assert_eq!(sep.top() - a.bottom(), px(4.));
+    assert_eq!(b.top() - sep.bottom(), px(4.));
     assert_eq!(menu.bottom() - b.bottom(), px(5.));
 }
 
@@ -458,8 +456,8 @@ impl Render for ModalCardProbe {
             );
         let footer = div()
             .debug_selector(|| "modal-footer".into())
-            .px(modal::footer_padding(&theme))
-            .py(modal::footer_padding(&theme))
+            .px(modal::header_padding_x(&theme))
+            .py(modal::footer_padding_y(&theme))
             .child(div().debug_selector(|| "modal-action".into()).h(px(10.)));
         div().size_full().flex().justify_center().child(
             div()
@@ -475,7 +473,7 @@ impl Render for ModalCardProbe {
 }
 
 #[gpui::test]
-fn modal_card_uses_zeds_header_and_footer_metrics(cx: &mut gpui::TestAppContext) {
+fn modal_card_uses_the_shared_header_and_footer_metrics(cx: &mut gpui::TestAppContext) {
     use crate::theme::ThemeId;
 
     cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
@@ -490,14 +488,13 @@ fn modal_card_uses_zeds_header_and_footer_metrics(cx: &mut gpui::TestAppContext)
     let footer = cx.debug_bounds("modal-footer").expect("footer laid out");
     let action = cx.debug_bounds("modal-action").expect("action laid out");
 
-    // Zed's `ModalHeader`: Base08 above, Base04 below, Base12 in from the sides.
-    assert_eq!(title.top() - header.top(), px(8.));
-    assert_eq!(header.bottom() - title.bottom(), px(4.));
-    assert_eq!(title.left() - header.left(), px(12.));
-    // Zed's `ModalFooter`: Base08 on all four sides.
-    assert_eq!(action.left() - footer.left(), px(8.));
-    assert_eq!(action.top() - footer.top(), px(8.));
-    assert_eq!(footer.bottom() - action.bottom(), px(8.));
+    // One 20px edge for the title and the actions.
+    assert_eq!(title.top() - header.top(), px(16.));
+    assert_eq!(header.bottom() - title.bottom(), px(12.));
+    assert_eq!(title.left() - header.left(), px(20.));
+    assert_eq!(action.left() - footer.left(), px(20.));
+    assert_eq!(action.top() - footer.top(), px(12.));
+    assert_eq!(footer.bottom() - action.bottom(), px(12.));
 }
 
 // ── model picker ↑/↓ end to end ───────────────────────────────────────
@@ -833,16 +830,8 @@ fn quota_popup_scrolls_instead_of_clipping_its_last_card(cx: &mut gpui::TestAppC
         body.size.height < popup.size.height,
         "the card list did not leave room for the header: body {body:?}, popup {popup:?}"
     );
-    // The chip is a top-bar meter: it sits above the composer, and its
-    // popover hangs below it without covering it.
-    let chip = cx
-        .debug_bounds("top-quota")
-        .expect("quota chip laid out in the top bar");
-    let composer = cx.debug_bounds("composer-box").expect("composer laid out");
-    assert!(
-        chip.bottom() <= composer.top(),
-        "the quota chip is not in the top bar: chip {chip:?}, composer {composer:?}"
-    );
+    // The popover opens under the top bar's pill without covering it.
+    let chip = cx.debug_bounds("top-quota").expect("the usage pill");
     assert!(
         popup.top() >= chip.bottom(),
         "the popover must open below its chip: popup {popup:?}, chip {chip:?}"
@@ -1427,17 +1416,29 @@ fn the_gesture_guard_does_not_swallow_the_keyboard_shortcut(cx: &mut gpui::TestA
 /// Draw the real app on Settings → Privacy with the retention-mode select
 /// open: the chip reads "Delete", and its list holds "Archive" / "Delete".
 fn privacy_select_open(cx: &mut gpui::VisualTestContext) -> Entity<OrbitApp> {
+    settings_select_open(cx, SettingsSection::Privacy, SettingsSelect::RetentionMode)
+}
+
+/// Draw the real app on `section` with one of its selects open.
+fn settings_select_open(
+    cx: &mut gpui::VisualTestContext,
+    section: SettingsSection,
+    select: SettingsSelect,
+) -> Entity<OrbitApp> {
     use crate::theme::{Theme, ThemeId};
 
-    cx.update(|_, cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+    cx.update(|_, cx| {
+        cx.set_global(Theme::for_id(ThemeId::Orbit));
+        cx.set_global(crate::theme::AppearancePrefs::default());
+    });
     let app = cx.update(|_, cx| cx.new(OrbitApp::new));
     let viewport = gpui::size(px(1200.), px(820.));
     let _ = cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone().into_element());
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.settings_open = true;
-            app.settings_section = SettingsSection::Privacy;
-            app.settings_select = Some(SettingsSelect::RetentionMode);
+            app.settings_section = section;
+            app.settings_select = Some(select);
             app.settings_select_highlight = Some(1);
             cx.notify();
         });
@@ -1462,7 +1463,7 @@ fn settings_select_rows_fill_the_popup(cx: &mut gpui::TestAppContext) {
     let list = cx
         .debug_bounds("settings-select-list")
         .expect("the option list laid out");
-    assert_eq!(popup.size.width, px(360.), "the popup keeps its width");
+    assert_eq!(popup.size.width, px(240.), "the popup keeps its width");
     assert!(
         list.size.width > popup.size.width - px(4.),
         "the list {list:?} fills the popup {popup:?} instead of collapsing"
@@ -1490,13 +1491,21 @@ fn settings_select_rows_fill_the_popup(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn settings_select_filter_resets_scrolled_cursor(cx: &mut gpui::TestAppContext) {
     let cx = cx.add_empty_window();
-    let app = privacy_select_open(cx);
+    let app = settings_select_open(
+        cx,
+        SettingsSection::Appearance,
+        SettingsSelect::DarkTheme,
+    );
+    let first = crate::theme::themes_for(crate::theme::ThemeMode::Dark)
+        .next()
+        .expect("a dark palette")
+        .label();
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.settings_select_scroll
                 .scroll_to_item(1, ScrollStrategy::Center);
             app.settings_filter
-                .update(cx, |filter, cx| filter.set_text("arch", cx));
+                .update(cx, |filter, cx| filter.set_text(first, cx));
         });
     });
     cx.update(|_, cx| {
@@ -1517,11 +1526,15 @@ fn settings_select_filter_resets_scrolled_cursor(cx: &mut gpui::TestAppContext) 
 #[gpui::test]
 fn settings_select_shows_no_matches_inside_the_popup(cx: &mut gpui::TestAppContext) {
     let cx = cx.add_empty_window();
-    let app = privacy_select_open(cx);
+    let app = settings_select_open(
+        cx,
+        SettingsSection::Appearance,
+        SettingsSelect::DarkTheme,
+    );
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.settings_filter
-                .update(cx, |filter, cx| filter.set_text("er", cx));
+                .update(cx, |filter, cx| filter.set_text("zzzz", cx));
             cx.notify();
         });
     });
@@ -1543,6 +1556,50 @@ fn settings_select_shows_no_matches_inside_the_popup(cx: &mut gpui::TestAppConte
         empty.left() >= popup.left() && empty.right() <= popup.right(),
         "the no-matches row {empty:?} must sit inside the popup {popup:?}"
     );
+}
+
+/// A list that fits needs no filter: the menu is only its options, and the
+/// arrows still move the cursor.
+#[gpui::test]
+fn a_short_settings_select_has_no_filter_and_takes_the_arrows(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    let (app, cx) = cx.add_window_view(|_, cx| {
+        crate::bind_keys(cx);
+        cx.set_global(Theme::for_id(ThemeId::Orbit));
+        let mut app = OrbitApp::new(cx);
+        app.settings_open = true;
+        app.settings_section = SettingsSection::Privacy;
+        app
+    });
+    cx.simulate_resize(gpui::size(px(1200.), px(820.)));
+    cx.run_until_parked();
+    let chip = cx
+        .debug_bounds("session-retention-mode-select")
+        .expect("the select laid out");
+    assert!(chip.size.width >= px(144.), "a select keeps its least width: {chip:?}");
+    cx.simulate_click(chip.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+
+    let popup = cx.debug_bounds("settings-select-popup").expect("the menu opened");
+    let list = cx.debug_bounds("settings-select-list").expect("its options");
+    assert!(
+        popup.size.height - list.size.height < px(4.),
+        "nothing sits over the options: {popup:?} vs {list:?}"
+    );
+    let cursor = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|_, cx| app.read(cx).settings_select_highlight)
+    };
+    let start = cursor(cx).expect("the cursor starts on the choice");
+    let (key, next) = if start == 0 { ("down", 1) } else { ("up", 0) };
+    cx.simulate_keystrokes(key);
+    assert_eq!(cursor(cx), Some(next));
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| {
+        let app = app.read(cx);
+        assert!(app.settings_select.is_none(), "Escape closes the menu");
+        assert!(app.settings_open, "and only the menu");
+    });
 }
 
 // ── modal cards size to their content ─────────────────────────────────
@@ -1699,7 +1756,8 @@ fn appearance_theme_rows_are_compact_dropdowns(cx: &mut gpui::TestAppContext) {
         let chip = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} laid out"));
         assert!(chip.size.height <= px(40.), "{id} is a compact trigger: {chip:?}");
         assert!(
-            chip.right() <= mode.right() + px(1.),
+            // The segments sit inside their track's 2px padding.
+            chip.right() <= mode.right() + px(3.),
             "{id} shares the control column: {chip:?} vs {mode:?}"
         );
     }

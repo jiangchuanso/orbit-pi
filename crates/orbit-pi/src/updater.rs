@@ -107,22 +107,22 @@ const FEED_URL: &str = match option_env!("ORBIT_UPDATE_FEED_URL") {
 // published release. Keep these paths in sync with `.github/workflows/release.yml`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const DEFAULT_FEED_URL: &str =
-    "https://github.com/imrj05/orbit/releases/latest/download/appcast-macos-aarch64.xml";
+    "https://github.com/imrj05/orbit-pi/releases/latest/download/appcast-macos-aarch64.xml";
 #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
 const DEFAULT_FEED_URL: &str =
-    "https://github.com/imrj05/orbit/releases/latest/download/appcast-macos-x86_64.xml";
+    "https://github.com/imrj05/orbit-pi/releases/latest/download/appcast-macos-x86_64.xml";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const DEFAULT_FEED_URL: &str =
-    "https://github.com/imrj05/orbit/releases/latest/download/appcast-linux-aarch64.xml";
+    "https://github.com/imrj05/orbit-pi/releases/latest/download/appcast-linux-aarch64.xml";
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const DEFAULT_FEED_URL: &str =
-    "https://github.com/imrj05/orbit/releases/latest/download/appcast-linux-x86_64.xml";
+    "https://github.com/imrj05/orbit-pi/releases/latest/download/appcast-linux-x86_64.xml";
 #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
 const DEFAULT_FEED_URL: &str =
-    "https://github.com/imrj05/orbit/releases/latest/download/appcast-windows-aarch64.xml";
+    "https://github.com/imrj05/orbit-pi/releases/latest/download/appcast-windows-aarch64.xml";
 #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
 const DEFAULT_FEED_URL: &str =
-    "https://github.com/imrj05/orbit/releases/latest/download/appcast-windows-x86_64.xml";
+    "https://github.com/imrj05/orbit-pi/releases/latest/download/appcast-windows-x86_64.xml";
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const DEFAULT_FEED_URL: &str = "";
 
@@ -1215,6 +1215,18 @@ fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
         std::thread::sleep(POLL_INTERVAL);
     }
     true
+}
+
+/// Whether `pid` could be a running process. Where that is not known (Windows),
+/// it could be.
+pub(crate) fn process_may_be_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    return process_alive(pid);
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -2762,10 +2774,17 @@ mod tests {
             -1
         );
         drop(lock);
-        assert_eq!(
-            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        // A child another test is starting holds a copy of the lock's
+        // descriptor until it execs, so the release can land a moment late.
+        let released = (0..200).any(|_| {
+            // SAFETY: `other` keeps the descriptor open for the whole call.
+            let free = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        });
+        assert!(released, "the lock outlived its guard");
     }
 
     #[cfg(unix)]

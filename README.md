@@ -1,6 +1,6 @@
 # Orbit PI
 
-[![CI](https://github.com/imrj05/orbit/actions/workflows/ci.yml/badge.svg)](https://github.com/imrj05/orbit/actions/workflows/ci.yml)
+[![CI](https://github.com/imrj05/orbit-pi/actions/workflows/ci.yml/badge.svg)](https://github.com/imrj05/orbit-pi/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](https://rustup.rs/)
 
@@ -58,7 +58,7 @@ slots; catalog additions/removals can reassign them):
 
 - **Shell commands** share a panel. Expand a purpose row to see the command and its output. Orbit uses the agent’s description when available, otherwise a local summary or the command itself. Hover or Tab to switch between formatted and raw output or copy the original text.
 
-- [Computer use on macOS](docs/computer-use.md) is bundled with Orbit and off by default: enable it in **Settings → Permissions → Computer use**, grant the macOS permissions it needs, then choose **+ → Start a computer-use task…** in a local chat to review a window, inspect or press a labeled button, or save a short silent recording. You choose the target each time. An opt-in **App control** switch in the same place lets the agent screenshot, click, type, press keys, scroll, drag and use menus in an app you approve for the chat (browsers view-only, terminals click-only), in the background, while a live band above the composer shows the agent's window, with Enlarge, Open app and Stop. Two more opt-in switches add **full-screen control** (the agent uses your real mouse and keyboard on the whole display, with an always-visible badge, Stop, Esc Esc and pause when you move the mouse) and **clipboard** text access; only one chat can hold an app or the screen at a time. **Active grants** on the same page lists what every chat holds, with Revoke and Stop all, and switching a capability off ends its grants in every chat.
+- [Computer use on macOS](docs/computer-use.md) is bundled with Orbit and off by default: enable it in **Settings → Permissions → Computer use**, grant the macOS permissions it needs, then choose **+ → Start a computer-use task…** in a local chat to review a window, inspect or press a labeled button, or save a short silent recording. You choose the target each time. An opt-in **App control** switch in the same place lets the agent screenshot, click, type, press keys, scroll, drag and use menus in an app you approve for the chat (browsers view-only, terminals click-only), in the background, while a live band above the composer shows the agent's window and names what it is doing, with Enlarge, Open app and Stop. The agent's own pointer shows where it acts, there and over the real window, and never moves your mouse. If the switch is off when the agent needs an app, a card in the chat turns it on. Two more opt-in switches add **full-screen control** (the agent uses your real mouse and keyboard on the whole display, with an always-visible badge, Stop, Esc Esc and pause when you move the mouse) and **clipboard** text access; only one chat can hold an app or the screen at a time. **Active grants** on the same page lists what every chat holds, with Revoke and Stop all, and switching a capability off ends its grants in every chat.
 
 - Chat-style agent sessions — composer with model selection, thinking effort, follow-up queueing, mid-run steering, cancel, and streaming replies
 - Send expands when a draft is ready. Its paper plane folds into a Stop square during a run and back when the run ends. Reduce Motion makes both changes instant.
@@ -66,20 +66,26 @@ slots; catalog additions/removals can reassign them):
 - Tooltips and update-notice actions use subtle transitions that respect Reduce Motion.
 - **Pages and Settings sections arrive instead of appearing.** Files, Git, Usage, Worktrees, an expanded terminal and each Settings section fade their content in over the card's own canvas; the card and the Settings nav never move, and Reduce Motion paints the page at once.
 - **One workspace card.** The chat, pages, terminal and docks share a single rounded card beside a flat, borderless sidebar; opening a panel moves a divider inside the card, never its outline.
-- **A calm sidebar.** 32px rows on one text edge, project icons on soft tiles in their own colour, **New session** first, and the sort and view menu on the **Projects** row.
+- **Works in a narrow window.** Down to 720px, side panels and the sidebar open over the conversation instead of squeezing it, and return to their places when you widen the window.
+- **A calm sidebar.** 32px rows on one text edge, plain project icons, **New session** first, and the sort and view menu on the **Projects** row.
 - **Panels that slide instead of snapping.** Opening or closing the sessions sidebar, Review, Subagents, the Explorer or session details eases that panel's own width, and the bottom terminal its own height, with the chat taking the space back on the same curve. A panel can be caught mid-slide and reversed — it resumes from the width on screen rather than jumping — and a closed dock leaves the tree entirely. Reduce Motion takes the end state on the frame it changes.
 - **Subagents beside the chat** — open a delegated child from its card into the **Subagents** dock, its own right panel apart from Review, and watch its transcript stream live: what it reads, runs and thinks, and its answer, drawn like the main chat. One entry per subagent shows its state (running, done, failed) and elapsed time, same-named agents are numbered, a top-bar chip brings the dock back, entries follow their session, and a dock you hid stays hidden when you come back
 - Transcript text selection like Pi's TUI: drag across messages, double-click a word (paths, `snake_case` and `kebab-case` select whole), triple-click a wrapped line, and drag after either to extend by words or lines
 - A send is in flight from the keystroke: pressing Enter flips the composer to Stop and starts the live “Working for…” row at the send, instead of waiting for pi’s first streamed token. A second Enter queues a follow-up rather than racing a second prompt, and a prompt pi rejects unwinds that state
 - **Enter behavior** — Settings → Agent → Behavior picks what Enter does: queue a follow-up (default) or steer the running task. Alt/Option+Enter uses the other mode, and ⌘⇧Enter / Ctrl+Shift+Enter always steers; the composer shows platform-aware keycap hints during a run
 - **Suggested next message** — after a run, the empty composer can show a likely next message in grey. Press Tab to write it in, then edit or send it; typing hides it and Esc dismisses it. Off by default (Settings → Agent → Follow-up suggestions), because each suggestion is an extra model request
+- **Mac text keys** — on macOS, ⌃A / ⌃E, ⌃B / ⌃F and ⌃P / ⌃N move the caret in every text field as they do in native fields and shells. Windows and Linux add Ctrl+E (end of line); there the other keys are Orbit shortcuts
 - **Spelling marks in the composer** — misspelled words get a wavy underline once you pause typing, the way a native text view marks them, and right-clicking one offers the checker's suggestions plus **Learn spelling** (Settings → Agent → Check spelling turns it off). The checker skips what is not prose: fenced and inline code, paths, identifiers, commands and `@`-mentions, so a prompt is only marked where it reads as English. No auto-correction, and no grammar checking — a prompt is mostly imperatives and code, which Apple's grammar checker flags even when it is right. macOS only
 - Compact hints immediately left of the context-window indicator show both sending modes while the agent is working. Steering takes effect after the current response and tools finish; idle Enter sends normally, and Shift+Enter inserts a new line
+- **Questions** — when the agent needs a decision, its options open above the composer: pick one or several, type your own answer, and go back before you submit. It works in every mode and on remote machines with nothing to install, and gives way to a question extension you already use
 - **Composer cards** stack above the input, with permission requests and questions closest to it. Queued follow-ups also appear at the end of the transcript until pi takes them. **Clear queue** removes all pending follow-ups and steering messages. Steering stays in the composer.
-- **Edit queued messages, or send one now** — the queue bar above the composer gives every pending steer and follow-up its own **Edit** (inline field, ⏎ saves, Esc cancels) and **Send now**, which moves that message to the front of the steering lane so pi delivers it before the next model call. If the queue may contain images, Orbit leaves it untouched: pi returns queued text but not the attachments needed to rebuild it.
+- **Edit queued messages, send one now, or remove one** — the queue bar above the composer gives every pending steer and follow-up its own **Edit** (inline field, ⏎ saves, Esc cancels) and **Send now**, which moves that message to the front of the steering lane so pi delivers it before the next model call. If the queue may contain images, Orbit leaves it untouched: pi returns queued text but not the attachments needed to rebuild it.
 - **Workflow modes** — scope a session to **Plan**, **Build**, or **Ask**: Plan and Ask are read-only (write tools disabled, bash gated), so you can explore and plan before switching to Build
+- **Each model keeps its thinking level** — switching back to a model restores the level you last used on it, and a model can be taken off the picker's **Recents**
+- **Fast mode for OpenAI** — a **Fast** switch before the model name asks OpenAI for quicker replies, for ChatGPT sign-in and API keys. Its label names the extra cost (2× or 2.5×). Off by default, set per session, and not passed to subagents; SSH sessions do not have it
 - GPU-rendered transcript — virtualized so cost is independent of message count, with stick-to-latest streaming and coalesced commits
 - GFM markdown and syntax-highlighted code; highlighting is paint-only so streaming code blocks never reflow. Markdown images (issue and PR bodies, agent replies) load inline over HTTPS at their own size, scaled to the column; an image that cannot load shows its alt text and an **Open** action for the browser
+- **GitHub bodies as GitHub shows them** — pull requests, issues, comments and reviews keep their inline badges, folding `<details>`, quotes, tables and diagrams, with no webview
 - **Wide transcript tables** wrap to fit the chat; past their minimum column width they pan sideways with Shift+wheel; a plain wheel scrolls the conversation
 - **Mermaid flowcharts drawn natively** — a `flowchart`/`graph` fence paints as a real diagram
   (GPUI paths and text, no webview), `subgraph` groups included, with the copyable source one
@@ -88,10 +94,15 @@ slots; catalog additions/removals can reassign them):
 - In-transcript find (⌘F) and a full-window image lightbox
 - **Usage in the menu bar (macOS)** — the menu-bar icon shows the headline quota (`62%`); click it for a two-tab panel — an Overview of spend, a seven-day chart, every provider's tightest limit and spend by provider, and a Providers tab where each provider's session limit sits on an animated dial and its weekly/monthly limits on segmented bars marked with today's norm, reset countdowns and balances, today's and this week's spend with a seven-day bar strip, and a pace line where the provider states the window's length ("Runs out in 1h 40m at this pace") — over any app and with the main window closed. Right-click keeps Show Orbit / New task / Quit. **Usage alerts** notify you when a limit passes your threshold (75–95 %) and when it runs out, once per limit per reset (Settings → General → Usage)
 - The session title bar shows the local project logo beside the folder name, trimming transparent padding when available.
-- **Session details side panel** — the top bar's `ⓘ` chip opens an inspector in the right dock — rename (or generate a title), the machine, folder and branch, model and thinking level, context usage, activity (prompts sent, replies received, tool calls and failures), session token and cost totals, working-tree changes with Review / Commit, and the copyable session id and file shown in full — beside the chat, sharing it with Review and the Explorer
+- **Session details side panel** — the top bar's `ⓘ` chip opens an inspector in the right dock — rename (or generate a title), the machine, folder, branch and access mode, the instruction files in force, the enabled MCP servers and their state, the branch's pull request (size, checks, review and merge readiness, with Create PR when there is none), model and thinking level, context usage, activity (prompts sent, replies received, tool calls and failures), session token and cost totals, working-tree changes with Review / Commit, and the copyable session id and file shown in full — beside the chat, at the chat's own text size and a width you can drag, sharing the dock with Review and the Explorer
+- **Shell commands** — type `!command` to run it in the session's folder; output streams above the message box and joins the conversation. `!!command` keeps it from the model. Escape or Stop ends it
+- **Session tree** — the command palette shows every branch of a session and continues from the message you pick. It also opens the parent session and starts a new task linked to this one
+- **Next model / next thinking level** — ⌘⇧I and ⌘⇧L (Ctrl on Windows and Linux)
+- **Whole session as HTML** — exports every branch with thinking, tool output, images and the system prompt, after a notice listing what the page contains. For local sessions only
 - Save any settled response as Markdown from its footer, or export the **visible transcript** from the command palette. Both use a native save dialog and refuse to overwrite files. Exports omit thinking, tool output, and image data; the visible transcript may omit earlier history after compaction
 - **Compressed image attachments** — images you attach or paste are downscaled and re-encoded at ingest (1400 px longest edge, 512 KiB base64, JPEG; transparency keeps lossless WebP), so a large screenshot no longer bloats the prompt or the session history; the status line reports the before/after size
 - **An attachment tray for images, files, and long pastes** — every queued item is one chip above the input showing what it is (image thumbnail or file-type badge), its name, its size or line count, and its own remove button; two or more chips add a count header with **Clear**. Dropping or picking a non-image file, or pasting one copied in macOS Finder or Windows Explorer, queues it as a file chip instead of splicing a path into the sentence, and on send it folds into the prompt as an `@path` mention the agent opens with its tools. The sent message shows those files as the same chips under the bubble (the path stays selectable), so a reloaded session looks like the live send. Pasting an image file copied in Finder or Windows Explorer attaches its contents rather than its file icon. On Linux, file URI lists exposed as clipboard text are supported; file-only clipboard offers are not yet supported. The **+** menu picks several images or files at once. All three kinds share one eight-item budget
+- **Click a file in chat to open it in Orbit** — project files the agent names in inline code or a link, the paths in its tool rows and the changed-files card open in Orbit's file viewer. A short name such as `usage/view.rs` works when only one file matches.
 - **Open or save local artifacts from chat** — right-click a path in a local session's main transcript to open it, reveal it in your file manager, copy its path, or save a copy of the file
 - **Quote a passage into your next message** — select text in the transcript, then right-click it (or press Shift+F10) and pick **Quote in Composer**: the passage lands above the input as a quote with an optional one-line comment, and sending puts each quote (oldest first) and its comment ahead of what you typed. The quote is the text you saw, not its Markdown source, and the sent message shows it as a quote above your bubble. Up to eight quotes per message; they stay with the session's draft
 - Tool activity — bash, edit, read, and thinking rows drawn natively, expanding into Arguments/Output cards with per-section copy
@@ -126,7 +137,7 @@ slots; catalog additions/removals can reassign them):
 - Execution status for sessions observed during this app launch — Running, Waiting for approval/input, Retrying, Compacting, Completed, Failed, Stopped, Disconnected, or Idle. Open and background sessions use the same real pi events; outcomes remain after reading and switching. Historical or externally written sessions get no guessed status
 - A turn that ends while you are elsewhere leaves a separate unread mark on its row (a green eye plus "Needs review", or a red cross with a corner dot when it failed) until you open it in the foreground. Reading spends the mark and leaves the Completed/Failed state behind; a collapsed project shows only its header, which carries the most urgent state of the sessions it hides
 - Native approvals and input dialogs stay pending when you switch sessions, and return with their answers intact when you reopen the session
-- Background turn notifications — a desktop banner and alert sound when the window isn't frontmost, an in-app toast otherwise, and a heads-up when a run is waiting on an extension dialog
+- Background turn notifications on macOS, Windows and Linux — a desktop banner and alert sound when the window isn't frontmost, an in-app toast otherwise, and a heads-up when a run is waiting on an extension dialog
 
 **Safeguards**
 
@@ -134,8 +145,9 @@ slots; catalog additions/removals can reassign them):
 - Access modes — Supervised, Auto-accept edits, or Full access, chosen from the composer
 - Enforced by a bundled pi extension that hooks `tool_call` and confirms mutating calls the mode does not auto-approve
 - An inline bar above the composer offers **Allow once / Always allow this tool / Deny** (↑ ↓ ⏎ esc), with the allowlist recorded per mode
-- **Permissions** — one row per tool family (commands, edits, reads, fetches, MCP, delegation, other) with `Inherit · Allow · Ask · Deny`, the resolved value shown beside it, and pattern rules beneath (`rm *` → Deny). Switch the scope between every session, main sessions only, or one subagent. Full access still means full access: it is answered before the rules, so nothing asks and nothing is refused there. "`bash` may run, but `rm` asks" needs no mode change; a subagent has no approval window, so its rules are what let a worker use a command at all
-- A confirmation guard, not a sandbox — pi ships no sandbox, and Orbit does not add one. Permission rules change when Orbit asks; they are not a shell parser, so a chained command is never auto-approved by an `allow` rule
+- **Permissions** — one row per tool family (commands, edits, reads, fetches, MCP, delegation, other) with `Inherit · Allow · Ask · Deny`, the resolved value shown beside it, and pattern rules beneath (`rm *` → Deny). Switch the scope between every session, main sessions only, or one subagent. Full access is answered before the rules, so nothing asks and nothing is refused there, except what would leave the sandbox while that is on. "`bash` may run, but `rm` asks" needs no mode change; a subagent has no approval window, so its rules are what let a worker use a command at all
+- **Sandbox** (macOS, off by default) — Settings → Permissions runs the agent's commands so that they can change only the project and temporary files. Orbit asks when one connects to a new site or needs another folder: allow it once, for the chat or always, and take it back in Settings. Local commits work; git hooks, git config, `.pi` and `.orbit` stay read-only. Everyday git, such as push and pull, does not ask; running anything else outside the sandbox always does, in Full access too. MCP servers, other extensions' tools and `!` commands are not covered, and commands can still read your files
+- Without the sandbox, access modes and rules are a confirmation guard, not a boundary. Permission rules change when Orbit asks; they are not a shell parser, so a chained command is never auto-approved by an `allow` rule
 - **Subagents** — the model can delegate a scoped task to a child `pi` process with its own context window and get back a short report plus its cost. Children inherit the session's access and workflow modes; a delegation the session mode cannot finish is refused before it spends anything. Cross-workspace children never inherit project trust or MCP secrets
 - **Read-only workflow enforcement** — Plan and Ask use conservative per-command shell policies, reject mutating options and subcommands, and default-deny MCP, custom, and orchestration tools even under Full access. Invalid persisted mode state falls back to the session's own branch record instead of silently becoming Build
 - **Network and updater bounds** — quota credentials go only to exact official HTTPS origins; clone URLs lose embedded credentials before remote use; avatar responses have HTTPS, timeout, redirect, and size limits. The updater uses an owner-only scratch root and extracts the same open artifact whose signature was verified
@@ -146,9 +158,11 @@ Settings → **Git Accounts** inspects local Git author settings, generic and ho
 
 - Review side pane with selectable sources — **Last Turn** (exactly what one agent turn changed, from per-turn checkpoints), Uncommitted, Unstaged, Staged, Committed, and Branch; changes arriving during a refresh trigger a follow-up read
 - Diff view controls: collapse or expand each file, wrap or pan long lines, unified or side-by-side rows, docked / full page / minimized, a changed-file count with previous / next arrows and the reader's place among the files, and full keyboard operation (Tab focus stops, arrows, `n` / `p` between files, `[` / `]` between hunks)
+- **Review comments** — comment on a line or a range in Review (the gutter **+**, or `m`), then send every comment with one message. The agent replies beside the code, resolves what it fixed and can leave comments of its own
+- Threads live in the pi session, so they survive restarts and follow rewind and fork; **Resolve** and **Reopen** cost no model call, `t` steps through open threads, and a comment whose code is gone is marked **Outdated**
 - Git page in a folder that is not a repository yet: says so and offers **Initialize Git repository** (`git init`, your own default branch name); on a remote session it shows the host's own repository, branch, upstream, changes and last commit instead (read-only)
 - Git opens with the sessions sidebar hidden. Graph highlights HEAD and the unified diff carries each change’s color through both line numbers in Orbit dark. You can show it without changing your chat layout. On wide windows, Changes keeps the commit editor and diff side by side even when the working tree is clean, with sync or publish actions below the empty diff. The unified diff shows old and new line numbers side by side. On wide GitHub tabs, use the title bar to create an issue or pull request or refresh workflow runs. On Changes, open **…** to choose the commit message model or include unstaged changes. When included, the checkbox stays visible below the files so you can turn it off.
-- Git page for Changes / History / Graph / Stashes (an opened commit shows its files, author and committer, and — with `gh` — its pull request, who merged it, and its CI checks): staging, commit (⌘↵), stash push/pop/apply/drop, sync, push (including force-with-lease), pull, fetch, merge, and rebase, with recovery actions for rejected pushes and conflicts; the branch, Fetch, Pull and Push sit in the top bar, and on a wide window Changes is two cards — the commit box and the staged / changed file list beside a one-file diff with a Unified / Split switch, and History is a searchable commit list grouped by day beside the open commit, and Graph is a table of lanes, subject, author, date and hash; Stashes takes a named stash and shows each stash's files and diff beside the list; Issues and Pull requests sit as two cards, a compact list beside the open item
+- Git page for Changes / History / Graph / Stashes (an opened commit shows its files, author and committer, and — with `gh` — its pull request, who merged it, and its CI checks): staging, commit (⌘↵), stash push/pop/apply/drop, sync, push (including force-with-lease), pull, fetch, merge, and rebase, with recovery actions for rejected pushes and conflicts; the branch, Fetch, Pull, Push and Sync sit in the top bar (and in **…** on every tab), and on a wide window Changes is two cards — the commit box and the staged / changed file list beside a one-file diff with a Unified / Split switch, and History is a searchable commit list grouped by day beside the open commit, and Graph is a table of lanes, subject, author, date and hash; Stashes takes a named stash and shows each stash's files and diff beside the list; Issues and Pull requests sit as two cards, a compact list beside the open item
 - The commit bar's **Generate** button has its own model picker — a searchable chip beside it — so commit messages can run on a different (or smaller, local) model than the chat session, with **Active session model** restoring the default
 - The sidebar's Git button marks changed files and issues or pull requests opened since you last looked (with `gh`; Settings → Privacy turns the GitHub check off), and the Git page's tabs show those counts
 - GitHub at a glance on the Git page: the repository's name, visibility and stars (star or unstar in one click) in the tab bar, and the current branch's pull request with its checks and review state on the branch row, or **Create PR** when it has none
@@ -157,6 +171,7 @@ Settings → **Git Accounts** inspects local Git author settings, generic and ho
 - An **Agent** menu on issues and pull requests: work on an issue on a new linked branch (its PR then says `Closes #N`), fix it on the current branch, review or summarize a PR, or address its unresolved review comments
 - **For me** filters (review requested, assigned, created, mentioning me), **Assign me**, and **Request review…**
 - A pull request's changed files expand into an inline diff, with a comment button on each line that posts to GitHub
+- **Auto-fix pull requests**: after a push Orbit offers to watch the branch's pull request, and has the chat's agent fix failed checks, review comments and merge conflicts and push. It pauses after three tries and never merges or force-pushes. Off until you turn it on for a pull request (with `gh`)
 - An **Actions** tab with recent workflow runs (re-run failed, cancel), **Create release…** with generated notes, **Fork and push** when you can't push, **Copy GitHub link** from History and the file viewer, and review requests on the sidebar Git button
 - The clone dialog lists your GitHub repositories as you type, and picking one fills in the URL and folder
 - **Publish to GitHub** from the Git page's commit bar when a repository has commits but no remote: name it (prefilled from the folder), keep it private or make it public, and `gh repo create` adds it as `origin` and pushes the branch. **New pull request** pushes an unpublished branch first
@@ -189,7 +204,7 @@ Settings → **Git Accounts** inspects local Git author settings, generic and ho
 
 - Usage, skills, plugins, models, providers, MCP, appearance, and agent/runtime settings, backed by pi's on-disk data; Settings uses the shared UI type and control scale and keeps navigation scrollable in short windows. Tab reaches the section list; arrow keys move focus and Enter opens a section.
 - **MCP** — manage pi's MCP servers (global and per project) in Settings → MCP: add / edit / validate, a `${NAME}` secret store, live status and tool lists from `pi mcp list --json`, and applying changes by respawning pi with the session preserved
-- Providers — pi's live catalog plus custom endpoints (`models.json`), with API-key or OAuth sign-in and usage meters; connected and unconnected providers are rows on two grouped boards, and clicking a row opens its actions and its models as click-to-select chips (selected = offered by the composer's picker, context window where pi reports one, Hide all / Show all beside the count, and a per-provider **Search models…** field for model ids and names); the row's **Models**/**Configure** dialog edits the ids, endpoint and key without repeating the list. **Accounts** keeps more than one login per provider: each extra account is its own provider row (`ChatGPT (Codex) · Work`) with its own sign-in, and every account is usable in every session at once from the model picker
+- Providers — pi's live catalog plus custom endpoints (`models.json`), with API-key or OAuth sign-in and usage meters; connected and unconnected providers are rows on two grouped boards, and clicking a row opens its actions and its models as click-to-select chips (selected = offered by the composer's picker, context window where pi reports one, Hide all / Show all beside the count, and a per-provider **Search models…** field for model ids and names); the row's **Models**/**Configure** dialog edits the ids, endpoint and key without repeating the list. **Accounts** keeps more than one login per provider, custom ones included: each extra account is its own provider row (`ChatGPT (Codex) · Work`) with its own sign-in, and every account is usable in every session at once from the model picker. The picker labels your **Default** model and the one pi recommends for each provider, and the thinking picker labels the level new sessions start on and the one the model's maker advises
 - Plugins — install pi packages from npm, git, or a local path, global or per project; update, remove, reinstall, or toggle packages (including standalone local extension files), then use Restart pi to apply the change
 - Models — read from pi's own runtime, with a **default session model** and thinking level (Settings → Agent) applied to every new session; the choice lives in Orbit's own store and leaves pi's global settings alone
 - **Auto session titles** — a bundled pi extension names any session that has no title yet from its first exchange, with a model picker and an on/off toggle in Settings → Agent
@@ -200,6 +215,7 @@ Settings → **Git Accounts** inspects local Git author settings, generic and ho
 - **Star from About** — with the GitHub CLI signed in, Settings → About stars Orbit's repository in one click. A filled star means Starred, and removing it requires confirmation. Without a signed-in GitHub CLI, the Star button opens the repository in the browser
 - Appearance — **Light / Dark / System** as a segmented control, one design system whose fourteen palettes (the Orbit family including the neutral **Orbit Carbon**, Flexoki, Onyx and the near-black, lime-accented **Operational** pair) are picked from compact **Dark theme** and **Light theme** dropdowns (each option previewed by a small swatch in your accent) with one remembered choice each, an **Accent color** dropdown with colour dots, **built-in backgrounds** (gradients, a nature photo, anime-style illustrations and Hokusai / Hiroshige woodblock prints, one click each), **your backgrounds** (the pictures in your own `~/.orbit-pi/wallpapers/library/` folder, listed beside them and never bundled or uploaded), a customizable background (hero or full-window, with artwork effects, effect-intensity and pixel-size controls, and translucent surfaces), bundled interface fonts (including Onest), code fonts, sizes, spacing density, and **interface language** (English, 简体中文, 日本語, 한국어, Español, Français, Deutsch, Português do Brasil, Русский, Italiano, or the system language)
 - The workbench uses softly rounded shared controls and cards, with frosted floating surfaces where supported and opaque fallbacks for accessibility and platform preferences.
+- **Screen readers** — controls, dialogs and messages carry names, roles and states, and run status and notifications are announced.
 - **Desktop background** — a frosted-glass window: the system blurs your desktop behind Orbit (macOS vibrancy, Windows Acrylic) with contrast-floored translucent panes on top; dark palettes only
 - **Time format** in Settings → Appearance puts every time in Orbit on a 12-hour or 24-hour clock, or follows your computer.
 - **Dithered Hero** in Settings → Appearance → Background applies a fine dither and a bottom fade to your chosen image on the new-task screen. **Bottom fade** also works with Full window wallpapers.
@@ -212,13 +228,14 @@ Settings → **Git Accounts** inspects local Git author settings, generic and ho
 - Settings and the command palette share shortcut keycaps. Settings uses compact notices for credential changes.
 - Text fields, the file editor and terminal use theme selection colors. Selected editor tokens keep their syntax color when it remains readable.
 - Dividers adapt to their surface, with opaque edges retained in Orbit Contrast without wallpaper. Selected rows use an OKLCH lightness midpoint between hover and press. On opaque dark surfaces, the open session is a step brighter and the composer has a stronger border. Custom accents keep their base color, and menus and dialogs use soft, two-layer shadows.
-- System follows OS appearance changes live; new installations use System, while existing theme choices are preserved. A palette changes colour, never geometry
+- System follows OS appearance changes live; new installations use System with the neutral **Orbit** and **Orbit Light** themes, while existing theme choices are preserved. A palette changes colour, never geometry
 - With no wallpaper set, the new-task page is plain: the card's own fill, with no dot field or monogram and nothing animating
 - No telemetry: no analytics client, no identifier, and no queue (see [PRIVACY.md](PRIVACY.md))
 
 **Native**
 
-- A command palette (⌘P / ⌘K) and a registry-driven shortcut layer: the keymap, palette chips, and the Settings → Shortcuts reference all read from one command table, with Tab focus traversal, context-aware keys (review tree, pickers, dialogs), custom macOS window chrome, native dialogs, and reduce-motion
+- Editable shortcuts — Settings → Shortcuts lists every command; add, replace, remove or reset its keys, and search by name or by pressing keys. Changes apply at once and are kept in `~/.orbit-pi/keybindings.json`
+- A command palette (⌘P / ⌘K) and a registry-driven shortcut layer: the keymap, palette chips, menu bar and Settings → Shortcuts all read from one command table, with Tab focus traversal, context-aware keys (review tree, pickers, dialogs), custom macOS window chrome, native dialogs, and reduce-motion
 - Zed-derived, Orbit-adapted design tokens in `theme/tokens.rs` for spacing, type, controls, elevation and motion. Dynamic spacing follows UI font size and Spacing Density; other tokens use their own resolvers and preferences. Settings, usage, the sidebar, transcript chrome, pickers, modals, the Explorer, Git and terminal use the shared vocabulary.
 - **Open in** — open the workspace in a detected editor or terminal right from the header, with each app's real icon
 - macOS window handling — closing the window keeps the session, its pi process, and any running stream alive; clicking the Dock icon reopens that same session, and a run that settles with no window open still posts its notification. The window's frame, display, maximized state, and native fullscreen state are restored on the next open; leaving fullscreen returns to the remembered ordinary frame
@@ -293,11 +310,8 @@ for shipped work.
 
 | Issue | Area | Planned work |
 | --- | --- | --- |
-| [#145](https://github.com/imrj05/orbit/issues/145) | Transcript | Show queued follow-ups inline until pi takes them (pending review). |
-| [#146](https://github.com/imrj05/orbit/issues/146) | Composer | Show context usage and warn before sending oversized requests. |
-| [#148](https://github.com/imrj05/orbit/issues/148) | Explorer | Find files by fuzzy path, expand folders to a chosen depth and keep the parent path visible while scrolling. |
-| [#149](https://github.com/imrj05/orbit/issues/149) | Performance | Measure and publish a baseline for transcript scrolling performance. |
-| [#150](https://github.com/imrj05/orbit/issues/150) | Transcript | Give edit, todo, plan, search and MCP tool calls dedicated transcript views. |
+| [#145](https://github.com/imrj05/orbit-pi/issues/145) | Transcript | Show queued follow-ups inline until pi takes them (pending review). |
+| [#148](https://github.com/imrj05/orbit-pi/issues/148) | Explorer | Find files by fuzzy path, expand folders to a chosen depth and keep the parent path visible while scrolling. |
 
 ### In review
 
@@ -305,31 +319,30 @@ These features are implemented and awaiting manual verification.
 
 | Issue | Area | What to verify |
 | --- | --- | --- |
-| [#236](https://github.com/imrj05/orbit/issues/236) | Sessions | Verify conversation rewind and fork, Markdown export and SSH sessions on a real VPS. |
-| [#237](https://github.com/imrj05/orbit/issues/237) | Design system | Check shared UI components across every color palette. |
-| [#238](https://github.com/imrj05/orbit/issues/238) | Platform | Test worktree clone cancellation and the installer on Windows. |
+| [#146](https://github.com/imrj05/orbit-pi/issues/146) | Composer | Check the warning shown before sending a chat whose images exceed the provider's limit. |
+| [#150](https://github.com/imrj05/orbit-pi/issues/150) | Transcript | Check todo, plan and search cards in a live session. |
+| [#151](https://github.com/imrj05/orbit-pi/issues/151) | Accessibility | Listen through the main screens with VoiceOver, Narrator and Orca. |
+| [#152](https://github.com/imrj05/orbit-pi/issues/152) | Platform | Check banners, clicks and the alert sound on Windows and on Linux (GNOME and KDE). |
+| [#236](https://github.com/imrj05/orbit-pi/issues/236) | Sessions | Verify conversation rewind and fork, Markdown export and SSH sessions on a real VPS. |
+| [#237](https://github.com/imrj05/orbit-pi/issues/237) | Design system | Check shared UI components across every color palette. |
+| [#238](https://github.com/imrj05/orbit-pi/issues/238) | Platform | Test worktree clone cancellation and the installer on Windows. |
 
 ### Backlog
 
 | Issue | Area | Planned work |
 | --- | --- | --- |
-| [#7](https://github.com/imrj05/orbit/issues/7) | Settings | Add a dedicated view for configuring and debugging pi extensions. |
-| [#147](https://github.com/imrj05/orbit/issues/147) | Sessions | Run two sessions side by side. |
-| [#151](https://github.com/imrj05/orbit/issues/151) | Accessibility | Improve keyboard focus indicators, accessible labels and screen-reader support. |
-| [#152](https://github.com/imrj05/orbit/issues/152) | Platform | Add notification banners and alert sounds on Windows and Linux. |
-| [#153](https://github.com/imrj05/orbit/issues/153) | Transcript | Render Mermaid sequence, state, class and entity-relationship diagrams natively. |
-| [#239](https://github.com/imrj05/orbit/issues/239) | Transcript | Add a streaming text veil and limit display updates during streaming to 8.3 Hz. |
-| [#240](https://github.com/imrj05/orbit/issues/240) | Sessions | Connect remaining pi RPC actions for sessions, shell commands, exports and model controls. |
-| [#241](https://github.com/imrj05/orbit/issues/241) | Settings | Let users inspect individual subagent runs and their transcripts. |
-| [#242](https://github.com/imrj05/orbit/issues/242) | Settings | Remove obsolete per-session authentication routing. |
-| [#243](https://github.com/imrj05/orbit/issues/243) | Settings | Support multiple accounts for custom providers defined in `models.json`. |
-| [#244](https://github.com/imrj05/orbit/issues/244) | Review & Git | Browse remote GitHub commits and their graph. |
-| [#245](https://github.com/imrj05/orbit/issues/245) | Composer | Dictate prompts into the composer. |
-| [#246](https://github.com/imrj05/orbit/issues/246) | Remote | Send [turn notifications](docs/plans/remote-turn-notifications.md) to paired devices. |
-| [#247](https://github.com/imrj05/orbit/issues/247) | Platform | Run pi [directly in WSL](docs/plans/remote-targets.md) without an SSH server. |
-| [#248](https://github.com/imrj05/orbit/issues/248) | Remote | Edit and save files on the SSH host. |
-| [#249](https://github.com/imrj05/orbit/issues/249) | Remote | Support Git merge, rebase and guarded force-push over SSH. |
-| [#250](https://github.com/imrj05/orbit/issues/250) | Design system | Export theme tokens and fonts from Orbit’s design system. |
+| [#7](https://github.com/imrj05/orbit-pi/issues/7) | Settings | Add a dedicated view for configuring and debugging pi extensions. |
+| [#147](https://github.com/imrj05/orbit-pi/issues/147) | Sessions | Run two sessions side by side. |
+| [#153](https://github.com/imrj05/orbit-pi/issues/153) | Transcript | Render Mermaid sequence, state, class and entity-relationship diagrams natively. |
+| [#239](https://github.com/imrj05/orbit-pi/issues/239) | Transcript | Add a streaming text veil and limit display updates during streaming to 8.3 Hz. |
+| [#241](https://github.com/imrj05/orbit-pi/issues/241) | Settings | Let users inspect individual subagent runs and their transcripts. |
+| [#244](https://github.com/imrj05/orbit-pi/issues/244) | Review & Git | Browse remote GitHub commits and their graph. |
+| [#245](https://github.com/imrj05/orbit-pi/issues/245) | Composer | Dictate prompts into the composer. |
+| [#246](https://github.com/imrj05/orbit-pi/issues/246) | Remote | Send [turn notifications](docs/plans/remote-turn-notifications.md) to paired devices. |
+| [#247](https://github.com/imrj05/orbit-pi/issues/247) | Platform | Run pi [directly in WSL](docs/plans/remote-targets.md) without an SSH server. |
+| [#248](https://github.com/imrj05/orbit-pi/issues/248) | Remote | Edit and save files on the SSH host. |
+| [#249](https://github.com/imrj05/orbit-pi/issues/249) | Remote | Support Git merge, rebase and guarded force-push over SSH. |
+| [#250](https://github.com/imrj05/orbit-pi/issues/250) | Design system | Export theme tokens and fonts from Orbit’s design system. |
 
 ---
 
@@ -391,10 +404,10 @@ comes from [tandpfun/skill-icons](https://github.com/tandpfun/skill-icons) (MIT)
 
 - Rajeshwar Kashyap ([@imrj05](https://github.com/imrj05)), maintainer
 - Dumitru Moloșnic, for transcript scrolling and table fixes, per-workspace
-  "Open in" preferences, and the configurable Enter behavior ([#11](https://github.com/imrj05/orbit/pull/11),
-  [#17](https://github.com/imrj05/orbit/pull/17), [#33](https://github.com/imrj05/orbit/pull/33))
+  "Open in" preferences, and the configurable Enter behavior ([#11](https://github.com/imrj05/orbit-pi/pull/11),
+  [#17](https://github.com/imrj05/orbit-pi/pull/17), [#33](https://github.com/imrj05/orbit-pi/pull/33))
 - Bougie ([@bougieL](https://github.com/bougieL)), for reopening the window from
-  the macOS Dock ([#63](https://github.com/imrj05/orbit/pull/63))
+  the macOS Dock ([#63](https://github.com/imrj05/orbit-pi/pull/63))
 - Everyone who filed an issue, opened a pull request, or sent a report through
   Settings → Report a bug
 

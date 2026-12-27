@@ -93,6 +93,8 @@ pub(crate) enum PendingConfirm {
     /// Settings → Privacy → Clean up now, while the policy is set to delete:
     /// every old session file goes in one pass.
     RunSessionRetention,
+    /// Settings → Shortcuts → Reset all: every change, and the file they are in.
+    ResetShortcuts,
     UnstarOrbit,
     /// Settings → Subagents → Delete: the agent file on disk.
     DeleteSubagent {
@@ -124,6 +126,7 @@ impl PendingConfirm {
             Self::RemoveAccount { .. } => "provider-account-remove-confirm",
             Self::UnstarOrbit => "about-unstar-confirm",
             Self::RunSessionRetention => "session-retention-confirm",
+            Self::ResetShortcuts => "shortcuts-reset-confirm",
             Self::DeleteSubagent { .. } => "subagent-delete-confirm",
         }
     }
@@ -148,6 +151,7 @@ impl PendingConfirm {
             }
             Self::UnstarOrbit => tr!("settings.unstar_confirm"),
             Self::RunSessionRetention => tr!("settings.session_retention_confirm"),
+            Self::ResetShortcuts => tr!("shortcut.reset_all_title"),
             Self::RemoveProvider { .. } => tr!("settings.remove_this_provider"),
             Self::RemovePlugin { .. } => tr!("settings.remove_this_plugin"),
             Self::RemoveMcpServer { .. } => tr!("mcp.remove_confirm"),
@@ -213,6 +217,7 @@ impl PendingConfirm {
             }
             Self::UnstarOrbit => tr!("settings.unstar_tip"),
             Self::RunSessionRetention => tr!("settings.session_retention_confirm_body"),
+            Self::ResetShortcuts => tr!("shortcut.reset_all_body"),
             Self::RemoveProvider { .. } => tr!("settings.remove_provider_body"),
             Self::RemovePlugin { .. } => tr!("settings.remove_plugin_body"),
             Self::RemoveMcpServer { .. } => tr!("mcp.remove_confirm_body"),
@@ -239,6 +244,7 @@ impl PendingConfirm {
         match self {
             Self::UnstarOrbit => None,
             Self::RunSessionRetention => None,
+            Self::ResetShortcuts => None,
             Self::TrustHost(trust) => Some(object_line(
                 &format!("{}-host", self.id()),
                 trust.key.fingerprint.clone(),
@@ -397,6 +403,7 @@ impl PendingConfirm {
             Self::UploadRemoteFiles { .. } => tr!("remote_attachments.confirm_accept"),
             Self::UnstarOrbit => tr!("settings.remove"),
             Self::RunSessionRetention => tr!("settings.session_retention_mode_delete"),
+            Self::ResetShortcuts => tr!("shortcut.reset_all"),
             Self::RemoveProvider { .. } => tr!("settings.remove"),
             Self::RemovePlugin { .. } => tr!("settings.remove"),
             Self::RemoveMcpServer { .. } => tr!("mcp.remove"),
@@ -653,7 +660,8 @@ impl OrbitApp {
                 self.delete_workspace_files(cwd, label, cx)
             }
             PendingConfirm::UnstarOrbit => self.set_repo_star(false, cx),
-            PendingConfirm::RunSessionRetention => self.run_session_retention(cx),
+            PendingConfirm::RunSessionRetention => self.clean_up_sessions_now(cx),
+            PendingConfirm::ResetShortcuts => self.reset_all_shortcuts(cx),
             PendingConfirm::RemoveProvider { id, .. } => self.provider_remove(id, cx),
             PendingConfirm::RemovePlugin {
                 source, project, ..
@@ -760,6 +768,7 @@ mod tests {
                 name: "alpha".into(),
             },
             PendingConfirm::RunSessionRetention,
+            PendingConfirm::ResetShortcuts,
             PendingConfirm::RemoveAccount {
                 id: "openai~work".into(),
                 label: "Work".into(),
@@ -1087,22 +1096,16 @@ mod tests {
             mark.size.width >= px(36.),
             "mark {mark:?} is the size of a row tile, not a dialog media"
         );
-        // Media and text share the card's center axis without narrowing the copy.
+        // The mark leads, the question and its consequence read beside it.
         assert!(
-            mark.bottom() <= heading.top() + px(1.),
-            "mark {mark:?} sits beside the heading {heading:?} instead of above it"
+            mark.right() < heading.left(),
+            "mark {mark:?} overlaps the heading {heading:?}"
         );
         assert!(
             heading.size.height > mark.size.height,
-            "heading {heading:?} collapsed under the media"
+            "heading {heading:?} collapsed beside the media"
         );
-        for item in [mark, heading, target] {
-            assert!((item.center().x - card.center().x).abs() <= px(1.));
-        }
-        assert!((cancel.size.width - confirm.size.width).abs() <= px(1.));
-        assert!(
-            (cancel.left() - actions.left() - (actions.right() - confirm.right())).abs() <= px(1.)
-        );
+        assert!(confirm.right() <= actions.right());
         assert!(cancel.right() < confirm.left());
         assert!(
             mark.left() >= header.left() && mark.right() < header.right(),
@@ -1158,9 +1161,12 @@ mod tests {
                 "{} has no action label",
                 confirm.id()
             );
-            // Session retention acts on every old session at once; every
-            // other prompt has one object to name.
-            if !matches!(confirm, PendingConfirm::RunSessionRetention) {
+            // These act on everything of their kind at once; every other
+            // prompt has one object to name.
+            if !matches!(
+                confirm,
+                PendingConfirm::RunSessionRetention | PendingConfirm::ResetShortcuts
+            ) {
                 assert!(
                     confirm.target(&theme).is_some(),
                     "{} names no object",

@@ -1,6 +1,6 @@
 //! Orbit's bundled pi extensions.
 //!
-//! Orbit ships six small pi extensions under `contrib/` and loads them with
+//! Orbit ships small pi extensions under `contrib/` and loads them with
 //! `pi --extension <path>` on every session process it spawns:
 //!
 //! - **quota bridge** (`contrib/orbit-quota-extension/`) — fetches each
@@ -25,6 +25,18 @@
 //!   accounts are signed in separately and live in one session at once (see
 //!   [`crate::provider_accounts`]). Forwarded to subagents with the
 //!   guardrails, so a child can run an account's model too.
+//! - **review** (`contrib/orbit-review-extension/`) — the tools the agent reads
+//!   and answers review comment threads with. Its entry point is exported as
+//!   `ORBIT_REVIEW_EXTENSION`, which the guard and workflow extensions trust
+//!   those tools by. Never forwarded to subagents.
+//! - **ask** (`contrib/orbit-ask-extension/`) — the `ask_user_question` tool
+//!   behind the question panel (see [`crate::ask`]), left out when the user has
+//!   a question tool of their own. Trusted through `ORBIT_ASK_EXTENSION` like
+//!   the review tools. Never forwarded: a child has no one to ask.
+//! - **fast mode** (`contrib/orbit-fast-mode-extension/`) — asks OpenAI for its
+//!   Fast service tier in the sessions the user turned it on for (see
+//!   [`crate::fast_mode`]). Never forwarded: it costs more, and a child was not
+//!   what the user turned it on for.
 //!
 //! Nothing is installed and no settings file is touched: each extension is
 //! materialized under `~/.orbit-pi/` and rewritten only when its contents
@@ -43,13 +55,35 @@ const QUOTA_INDEX_JS: &str = include_str!("../../../contrib/orbit-quota-extensio
 const QUOTA_ADAPTERS_JS: &str = include_str!("../../../contrib/orbit-quota-extension/adapters.js");
 const GUARD_INDEX_JS: &str = include_str!("../../../contrib/orbit-guard-extension/index.js");
 const GUARD_POLICY_JS: &str = include_str!("../../../contrib/orbit-guard-extension/policy.js");
+const GUARD_APPROVALS_JS: &str =
+    include_str!("../../../contrib/orbit-guard-extension/approvals.js");
+const GUARD_NETWORK_JS: &str = include_str!("../../../contrib/orbit-guard-extension/network.js");
+const GUARD_PLAIN_GIT_JS: &str =
+    include_str!("../../../contrib/orbit-guard-extension/plain-git.js");
+const GUARD_SANDBOX_JS: &str = include_str!("../../../contrib/orbit-guard-extension/sandbox.js");
+const GUARD_SANDBOX_TOOL_JS: &str =
+    include_str!("../../../contrib/orbit-guard-extension/sandbox-tool.js");
 const GUARD_PACKAGE_JSON: &str =
     include_str!("../../../contrib/orbit-guard-extension/package.json");
+
+/// A host has no sandbox yet. Without this, one that is itself a Mac with the
+/// switch on would start a sandbox that Orbit does not show.
+const REMOTE_SANDBOX_JS: &str = "export const createSandbox = () => ({ start() {}, prepare() {}, stop() {}, approve() {}, verdict: () => null });\n";
+
+const GUARD_FILES: &[(&str, &str)] = &[
+    ("index.js", GUARD_INDEX_JS),
+    ("policy.js", GUARD_POLICY_JS),
+    ("approvals.js", GUARD_APPROVALS_JS),
+    ("network.js", GUARD_NETWORK_JS),
+    ("plain-git.js", GUARD_PLAIN_GIT_JS),
+    ("sandbox.js", GUARD_SANDBOX_JS),
+    ("sandbox-tool.js", GUARD_SANDBOX_TOOL_JS),
+];
 
 /// The guard as it is written onto a remote host. `package.json` ships too:
 /// it carries `"type": "module"`, without which Node loads `index.js` as
 /// CommonJS and the guard fails to import.
-const REMOTE_GUARD_FILES: [RemoteFile<'static>; 3] = [
+const REMOTE_GUARD_FILES: [RemoteFile<'static>; 4] = [
     RemoteFile {
         name: "index.js",
         contents: GUARD_INDEX_JS,
@@ -57,6 +91,10 @@ const REMOTE_GUARD_FILES: [RemoteFile<'static>; 3] = [
     RemoteFile {
         name: "policy.js",
         contents: GUARD_POLICY_JS,
+    },
+    RemoteFile {
+        name: "sandbox-tool.js",
+        contents: REMOTE_SANDBOX_JS,
     },
     RemoteFile {
         name: "package.json",
@@ -131,6 +169,34 @@ const QUOTA_FILES: &[(&str, &str)] = &[
     ("adapters.js", QUOTA_ADAPTERS_JS),
 ];
 
+const REVIEW_FILES: &[(&str, &str)] = &[
+    (
+        "index.js",
+        include_str!("../../../contrib/orbit-review-extension/index.js"),
+    ),
+    (
+        "tools.js",
+        include_str!("../../../contrib/orbit-review-extension/tools.js"),
+    ),
+    (
+        "threads.js",
+        include_str!("../../../contrib/orbit-review-extension/threads.js"),
+    ),
+];
+
+const ASK_FILES: &[(&str, &str)] = &[(
+    "index.js",
+    include_str!("../../../contrib/orbit-ask-extension/index.js"),
+)];
+
+const FAST_MODE_FILES: &[(&str, &str)] = &[
+    (
+        "index.js",
+        include_str!("../../../contrib/orbit-fast-mode-extension/index.js"),
+    ),
+    ("models.json", crate::fast_mode::MODELS_JSON),
+];
+
 const REMOTE_ENTRY: &[RemoteFile<'static>] = &[
     RemoteFile {
         name: "index.js",
@@ -143,7 +209,7 @@ const REMOTE_ENTRY: &[RemoteFile<'static>] = &[
 ];
 
 /// Only embedded sources cross SSH. The loader supplies ESM scope for all
-/// three subdirectories; agent definitions and settings come from the host.
+/// subdirectories; agent definitions and settings come from the host.
 fn remote_assets() -> anyhow::Result<(String, Vec<u8>)> {
     use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -151,6 +217,8 @@ fn remote_assets() -> anyhow::Result<(String, Vec<u8>)> {
         ("title", TITLE_FILES),
         ("quota", QUOTA_FILES),
         ("subagents", SUBAGENTS_FILES),
+        ("review", REVIEW_FILES),
+        ("ask", ASK_FILES),
     ];
     let bytes = serde_json::to_vec(files)?;
     // A cache namespace, not a security check: the installer also compares
@@ -207,6 +275,15 @@ pub(crate) struct BundledExtensions {
     /// The accounts extension's `index.js`; `None` when it could not be
     /// written (only the Default account of each provider is then available).
     accounts: Option<PathBuf>,
+    /// The review extension's `index.js`; `None` when it could not be written
+    /// (the agent then has no review tools).
+    review: Option<PathBuf>,
+    /// The ask extension's `index.js`; `None` when it could not be written
+    /// (the agent then asks in its reply).
+    ask: Option<PathBuf>,
+    /// The fast mode extension's `index.js`; `None` when it could not be written
+    /// (the switch is then hidden).
+    fast_mode: Option<PathBuf>,
 }
 
 impl BundledExtensions {
@@ -218,6 +295,19 @@ impl BundledExtensions {
             computer_use: Some((PathBuf::from("index.js"), PathBuf::from("helper"))),
             ..Default::default()
         }
+    }
+
+    /// A bundle whose fast mode extension counts as installed.
+    #[cfg(test)]
+    pub(crate) fn with_fast_mode() -> Self {
+        Self {
+            fast_mode: Some(PathBuf::from("index.js")),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn has_fast_mode(&self) -> bool {
+        self.fast_mode.is_some()
     }
 
     /// Materialize the bundled extensions under `~/.orbit-pi/`. Best-effort:
@@ -232,6 +322,9 @@ impl BundledExtensions {
             workflow: install_workflow_extension(),
             subagents: install_subagents_extension(),
             accounts: install_accounts_extension(),
+            review: install_review_extension(),
+            ask: install_ask_extension(),
+            fast_mode: install_fast_mode_extension(),
         }
     }
 
@@ -248,6 +341,16 @@ impl BundledExtensions {
             .is_absolute()
             .then(|| entry.to_str().map(str::to_owned))
             .flatten()
+    }
+
+    /// The value of `ORBIT_REVIEW_EXTENSION`.
+    fn review_extension_env(&self) -> &str {
+        trusted_entry(&self.review)
+    }
+
+    /// The value of `ORBIT_ASK_EXTENSION`.
+    fn ask_extension_env(&self) -> &str {
+        trusted_entry(&self.ask)
     }
 
     pub(crate) fn computer_use_helper(&self) -> Option<&Path> {
@@ -301,6 +404,9 @@ impl BundledExtensions {
     /// `env` carries Orbit's MCP secret values, so Pi can expand the
     /// `${NAME}` references in `mcp.json` without the config ever holding a
     /// raw credential. It applies to this child only.
+    ///
+    /// `computer_socket` is the session's app-control relay socket
+    /// (`ComputerUseHost`); with `None` the extension registers no app tools.
     pub(crate) fn spawn(
         &self,
         workspace: &Path,
@@ -309,40 +415,17 @@ impl BundledExtensions {
         approve_project: bool,
         computer_socket: Option<&Path>,
     ) -> anyhow::Result<PiClient> {
-        let routes = crate::provider_accounts::ProviderAccounts::load().routes()?;
-        self.spawn_with_accounts(
-            workspace,
-            apply_default,
-            env,
-            &routes,
-            approve_project,
-            computer_socket,
-        )
-    }
-
-    /// Spawn using an explicit per-session credential route snapshot. An
-    /// empty object also overrides any routes inherited by the Orbit process.
-    ///
-    /// `computer_socket` is the session's app-control relay socket
-    /// (`ComputerUseHost`); with `None` the extension registers no app tools.
-    pub(crate) fn spawn_with_accounts(
-        &self,
-        workspace: &Path,
-        apply_default: bool,
-        env: &[(String, String)],
-        routes: &str,
-        approve_project: bool,
-        computer_socket: Option<&Path>,
-    ) -> anyhow::Result<PiClient> {
+        // A session switch or restart in a test must not start the developer's
+        // own pi, which would run with their real home and sign-ins. A test
+        // that needs an agent here names a scripted one in `PI_BIN`.
+        if cfg!(test) && std::env::var_os(orbit_rpc::PI_BIN_ENV).is_none() {
+            anyhow::bail!("tests do not start the installed pi");
+        }
         // A `pi update` can restore the pristine RPC bundle while Orbit is
         // running; re-check before every spawn so a session switch or Runtime
         // restart still gets custom UI, quota, and auth. The unchanged fast
         // path is a stat, so this costs nothing in the common case.
         crate::rpc_patches::apply_on_launch();
-        if routes != "{}" {
-            crate::rpc_patches::ensure_auth_profile_routing(routes, false)
-                .map_err(anyhow::Error::msg)?;
-        }
         let mut args = if apply_default {
             SessionDefault::load().cli_args()
         } else {
@@ -366,10 +449,8 @@ impl BundledExtensions {
             serde_json::to_string(&env.iter().map(|(name, _)| name).collect::<Vec<_>>())?;
         let mut env_refs: Vec<(&str, &str)> = env
             .iter()
-            .filter(|(key, _)| key != "ORBIT_AUTH_PROFILE_ROUTES")
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        env_refs.push(("ORBIT_AUTH_PROFILE_ROUTES", routes));
         env_refs.push(("ORBIT_MCP_SECRET_NAMES", mcp_secret_names.as_str()));
         env_refs.push((
             "ORBIT_PROJECT_TRUST",
@@ -386,6 +467,16 @@ impl BundledExtensions {
         if let Some(entry) = computer_use_entry.as_deref() {
             env_refs.push(("ORBIT_COMPUTER_USE_EXTENSION", entry));
         }
+        // The guard and the workflow extension trust the review and question
+        // tools only when registered from exactly these entry points.
+        // Always set, so a value inherited from Orbit's own environment
+        // never reaches pi.
+        env_refs.push(("ORBIT_REVIEW_EXTENSION", self.review_extension_env()));
+        env_refs.push(("ORBIT_ASK_EXTENSION", self.ask_extension_env()));
+        // The folder a parent session was held to, and what it was allowed.
+        // This is nobody's child.
+        env_refs.push(("ORBIT_SANDBOX_ROOT", ""));
+        env_refs.push(("ORBIT_SANDBOX_ALLOW", ""));
         // The relay socket only means something beside the extension that
         // reads it, and only as an absolute, UTF-8 path.
         let computer_socket = computer_socket
@@ -436,11 +527,8 @@ impl BundledExtensions {
             .as_deref()
             .zip(password)
             .map(|(askpass, secret)| orbit_rpc::remote::SshPassword { askpass, secret });
-        // Remote profiles are unsupported; never forward local auth paths,
-        // even when an ssh SendEnv rule would otherwise inherit them.
         // A resume carries no workflow mode: the session's own record decides.
         let mut env = vec![
-            ("ORBIT_AUTH_PROFILE_ROUTES", "{}"),
             ("ORBIT_MCP_SECRET_NAMES", "[]"),
             (
                 "ORBIT_PROJECT_TRUST",
@@ -494,7 +582,6 @@ impl BundledExtensions {
             .zip(password)
             .map(|(askpass, secret)| orbit_rpc::remote::SshPassword { askpass, secret });
         let mut env = vec![
-            ("ORBIT_AUTH_PROFILE_ROUTES", "{}"),
             ("ORBIT_MCP_SECRET_NAMES", "[]"),
             (
                 "ORBIT_PROJECT_TRUST",
@@ -584,6 +671,9 @@ impl BundledExtensions {
             &self.workflow,
             &self.subagents,
             &self.accounts,
+            &self.review,
+            &self.ask,
+            &self.fast_mode,
         ]
         .into_iter()
         .flatten()
@@ -640,12 +730,10 @@ fn install_quota_bridge() -> Option<PathBuf> {
     install_extension(&home_dir()?, "quota-extension", QUOTA_FILES)
 }
 
+/// No `package.json` here, unlike on a host: with one, Node loads the files
+/// itself and the sandbox cannot import pi's own package.
 fn install_guard() -> Option<PathBuf> {
-    install_extension(
-        &home_dir()?,
-        "guard-extension",
-        &[("index.js", GUARD_INDEX_JS), ("policy.js", GUARD_POLICY_JS)],
-    )
+    install_extension(&home_dir()?, "guard-extension", GUARD_FILES)
 }
 
 fn install_accounts_extension() -> Option<PathBuf> {
@@ -673,6 +761,28 @@ fn install_suggestions_extension() -> Option<PathBuf> {
 
 fn install_subagents_extension() -> Option<PathBuf> {
     install_extension(&home_dir()?, "subagents-extension", SUBAGENTS_FILES)
+}
+
+fn install_review_extension() -> Option<PathBuf> {
+    install_extension(&home_dir()?, "review-extension", REVIEW_FILES)
+}
+
+fn install_ask_extension() -> Option<PathBuf> {
+    install_extension(&home_dir()?, "ask-extension", ASK_FILES)
+}
+
+/// An installed entry point as the guard and workflow extensions compare it
+/// with pi's `sourceInfo.path`, or `""`, which proves no tool.
+fn trusted_entry(entry: &Option<PathBuf>) -> &str {
+    entry
+        .as_deref()
+        .filter(|entry| entry.is_absolute())
+        .and_then(Path::to_str)
+        .unwrap_or("")
+}
+
+fn install_fast_mode_extension() -> Option<PathBuf> {
+    install_extension(&home_dir()?, "fast-mode-extension", FAST_MODE_FILES)
 }
 
 fn install_workflow_extension() -> Option<PathBuf> {
@@ -798,6 +908,83 @@ mod tests {
     }
 
     #[test]
+    fn the_review_extension_ships_every_file_it_imports() {
+        // Follow the relative imports from the entry through the shipped set.
+        for (file, contents) in REVIEW_FILES {
+            for import in contents.split("from \"./").skip(1) {
+                let name = import.split('"').next().unwrap();
+                assert!(
+                    REVIEW_FILES.iter().any(|(shipped, _)| *shipped == name),
+                    "{file} imports {name}, which is not shipped"
+                );
+            }
+        }
+        let dir = scratch_dir();
+        let entry = install_extension(&dir, "review-extension", REVIEW_FILES)
+            .expect("review extension installs");
+        assert!(entry.ends_with("review-extension/index.js"));
+        for name in ["tools.js", "threads.js"] {
+            assert!(entry.with_file_name(name).exists(), "{name} is installed");
+        }
+        fs::remove_dir_all(&dir).ok();
+
+        // Loaded locally and shipped to SSH hosts, never forwarded to a child.
+        let extensions = BundledExtensions {
+            review: Some(entry.clone()),
+            ..Default::default()
+        };
+        assert_eq!(extensions.extension_paths(), vec![entry]);
+        assert!(extensions.guardrails_json().is_none());
+        let (_, assets) = remote_assets().unwrap();
+        let assets: serde_json::Value = serde_json::from_slice(&assets).unwrap();
+        assert!(assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|extension| extension[0] == "review"));
+    }
+
+    #[test]
+    fn the_ask_extension_reaches_sessions_but_not_subagents() {
+        let dir = scratch_dir();
+        let entry =
+            install_extension(&dir, "ask-extension", ASK_FILES).expect("ask extension installs");
+        fs::remove_dir_all(&dir).ok();
+        let extensions = BundledExtensions {
+            ask: Some(entry.clone()),
+            ..Default::default()
+        };
+        assert_eq!(Some(extensions.ask_extension_env()), entry.to_str());
+        assert_eq!(extensions.extension_paths(), vec![entry]);
+        assert!(extensions.guardrails_json().is_none());
+        // Never left as Orbit inherited it, nor relative: pi reports full paths.
+        assert_eq!(BundledExtensions::default().ask_extension_env(), "");
+        let relative = BundledExtensions {
+            ask: Some("ask-extension/index.js".into()),
+            ..Default::default()
+        };
+        assert_eq!(relative.ask_extension_env(), "");
+        let (_, assets) = remote_assets().unwrap();
+        let assets: serde_json::Value = serde_json::from_slice(&assets).unwrap();
+        assert!(assets
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|extension| extension[0] == "ask"));
+    }
+
+    #[test]
+    fn the_ask_extension_registers_a_tool_the_panel_answers() {
+        let (_, source) = ASK_FILES[0];
+        let name = source
+            .split("ASK_TOOL = \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        assert!(crate::ask::is_ask_tool(name));
+    }
+
+    #[test]
     fn accounts_extension_ships_its_entry_and_helpers() {
         assert!(ACCOUNTS_INDEX_JS.contains("./aliases.js"));
         assert!(ACCOUNTS_INDEX_JS.contains("builtinProviders"));
@@ -900,12 +1087,31 @@ mod tests {
     }
 
     #[test]
+    fn the_review_extension_variable_never_keeps_an_inherited_value() {
+        let entry = std::env::temp_dir().join("review-extension/index.js");
+        let extensions = BundledExtensions {
+            review: Some(entry.clone()),
+            ..Default::default()
+        };
+        assert_eq!(Some(extensions.review_extension_env()), entry.to_str());
+        assert_eq!(BundledExtensions::default().review_extension_env(), "");
+        // A relative entry can't be matched against pi's provenance.
+        let extensions = BundledExtensions {
+            review: Some("review-extension/index.js".into()),
+            ..Default::default()
+        };
+        assert_eq!(extensions.review_extension_env(), "");
+    }
+
+    #[test]
     fn the_spawn_env_lists_only_the_guardrail_extensions() {
-        let paths = vec![
-            PathBuf::from("/home/u/.orbit-pi/guard-extension/index.js"),
-            PathBuf::from("/home/u/.orbit-pi/workflow-extension/index.js"),
-        ];
-        let json = bundled_extensions_env(&paths).expect("non-empty list");
+        let extensions = BundledExtensions {
+            guard: Some("/home/u/.orbit-pi/guard-extension/index.js".into()),
+            workflow: Some("/home/u/.orbit-pi/workflow-extension/index.js".into()),
+            review: Some("/home/u/.orbit-pi/review-extension/index.js".into()),
+            ..Default::default()
+        };
+        let json = extensions.guardrails_json().expect("non-empty list");
         let parsed: Vec<String> = serde_json::from_str(&json).expect("json array");
         assert_eq!(parsed.len(), 2);
         assert!(parsed[0].ends_with("guard-extension/index.js"));
@@ -935,6 +1141,43 @@ mod tests {
         assert!(entry.ends_with("title-extension/index.js"));
         assert!(entry.with_file_name("title.js").exists());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The guard fails to load, and so guards nothing, without a file it
+    /// imports.
+    #[test]
+    fn every_file_the_guard_imports_ships_with_it() {
+        fn imports(source: &str) -> impl Iterator<Item = &str> {
+            source
+                .split("from \"./")
+                .skip(1)
+                .map(|rest| rest.split('"').next().unwrap())
+        }
+        for (name, source) in GUARD_FILES {
+            for import in imports(source) {
+                assert!(
+                    GUARD_FILES.iter().any(|(file, _)| *file == import),
+                    "{name} imports {import}"
+                );
+            }
+        }
+        for file in &REMOTE_GUARD_FILES {
+            for import in imports(file.contents) {
+                assert!(
+                    REMOTE_GUARD_FILES.iter().any(|other| other.name == import),
+                    "{} imports {import} on a host",
+                    file.name
+                );
+            }
+        }
+        // The stand-in answers everything the guard asks of the real one.
+        for call in GUARD_INDEX_JS.split("sandbox.").skip(1) {
+            let name = call.split('(').next().unwrap();
+            if name.chars().all(|c| c.is_ascii_lowercase()) {
+                assert!(REMOTE_SANDBOX_JS.contains(name), "{name}");
+            }
+        }
+        assert!(!GUARD_FILES.iter().any(|(file, _)| *file == "package.json"));
     }
 
     /// The launch script travels as one argument of the remote login shell's
@@ -1041,7 +1284,6 @@ export default function (pi) {
             extensions: &[REMOTE_EXTENSIONS[0], question],
             env: &[
                 ("ORBIT_PROJECT_TRUST", "0"),
-                ("ORBIT_AUTH_PROFILE_ROUTES", "{}"),
                 ("ORBIT_MCP_SECRET_NAMES", "[]"),
             ],
             approve_project: false,

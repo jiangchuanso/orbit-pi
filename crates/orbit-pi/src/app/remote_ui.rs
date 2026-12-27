@@ -38,6 +38,53 @@ pub(super) struct LocalPi {
 }
 
 impl LocalPi {
+    #[cfg(all(test, unix))]
+    pub(super) fn for_test(client: PiClient) -> Self {
+        Self {
+            client,
+            #[cfg(target_os = "macos")]
+            computer: None,
+        }
+    }
+
+    pub(super) fn client(&self) -> &PiClient {
+        &self.client
+    }
+
+    /// Keep it as a chat in the background that was never on screen.
+    pub(super) fn into_parked(
+        self,
+        workspace: PathBuf,
+        transcript: Transcript,
+        turns: crate::turn_review::TurnClock,
+        mcp_stamp: u64,
+    ) -> ParkedSession {
+        ParkedSession {
+            client: self.client,
+            workspace: Some(workspace),
+            #[cfg(target_os = "macos")]
+            computer: self.computer,
+            #[cfg(target_os = "macos")]
+            computer_access: None,
+            #[cfg(target_os = "macos")]
+            computer_dock: Default::default(),
+            transcript,
+            busy: false,
+            execution: SessionExecution::default(),
+            interaction: ParkedInteraction::default(),
+            retry_detail: None,
+            mcp_stamp,
+            turns,
+            widgets: Vec::new(),
+            queue: PendingQueue::default(),
+            queue_images: Default::default(),
+            shell: Default::default(),
+            tree_moves: false,
+            review_sync: Default::default(),
+            parked_at: Instant::now(),
+        }
+    }
+
     pub(super) fn install(self, _app: &mut OrbitApp) -> PiClient {
         #[cfg(target_os = "macos")]
         {
@@ -70,9 +117,6 @@ impl OrbitApp {
         workspace: &Path,
         apply_default: bool,
     ) -> anyhow::Result<orbit_rpc::PiClient> {
-        if self.account_switching {
-            anyhow::bail!("Wait for the account switch to finish");
-        }
         let decision = self.project_trust_for(workspace);
         self.prompt_for_unknown_trust(workspace, decision);
         let approve_project = decision.is_trusted();
@@ -137,7 +181,7 @@ impl OrbitApp {
         }
     }
 
-    /// Snapshot account and trust settings on the UI thread. The launch itself
+    /// Snapshot MCP secrets and trust settings on the UI thread. The launch itself
     /// owns its inputs so New Session can run it on the background executor.
     pub(super) fn prepare_local_pi(
         &mut self,
@@ -145,10 +189,6 @@ impl OrbitApp {
         apply_default: bool,
         approve_project: bool,
     ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<LocalPi> + Send + 'static> {
-        if apply_default && self.current_session_path.is_none() {
-            self.provider_accounts.begin_session()?;
-        }
-        let routes = self.provider_accounts.routes()?;
         let mcp_env = if approve_project {
             self.mcp.secret_env()
         } else {
@@ -163,11 +203,10 @@ impl OrbitApp {
             let computer_socket = computer.as_ref().map(|host| host.socket_path());
             #[cfg(not(target_os = "macos"))]
             let computer_socket: Option<&Path> = None;
-            let client = extensions.spawn_with_accounts(
+            let client = extensions.spawn(
                 &workspace,
                 apply_default,
                 &mcp_env,
-                &routes,
                 approve_project,
                 computer_socket,
             )?;
@@ -189,6 +228,9 @@ impl OrbitApp {
     }
 
     pub(super) fn on_supervisor_disconnected(&mut self, cx: &mut Context<Self>) {
+        // A command's answer is lost with the bridge; its stored result comes
+        // back with the conversation.
+        self.shell = Default::default();
         let Some(host) = &self.remote else {
             return;
         };

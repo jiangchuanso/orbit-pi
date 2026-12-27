@@ -17,7 +17,7 @@ use gpui::{
     ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Image, InspectorElementId,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    ScrollEvent, SharedString, Style, Task, TextAlign, TextRun, UTF16Selection,
+    Role, ScrollEvent, SharedString, Style, Task, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine,
 };
 
@@ -28,7 +28,7 @@ use crate::{
     highlight::{self, Lang},
     mentions::{detect_trigger, tokenize_mentions, MentionKind, SharedAutocomplete, Trigger},
     theme, Backspace, Copy, Cut, Delete, DeleteWordBackward, Down, End, Home, Left, LineLeft, LineRight, Newline,
-    Paste, Redo, Right, SelectAll, SelectLeft, SelectLineLeft, SelectLineRight, SelectRight,
+    ParagraphEnd, ParagraphStart, Paste, Redo, Right, SelectAll, SelectLeft, SelectLineLeft, SelectLineRight, SelectRight,
     SelectWordLeft, SelectWordRight, Undo, Up, WordLeft, WordRight,
 };
 
@@ -571,6 +571,38 @@ impl ComposerInput {
 
     pub fn text(&self) -> String {
         self.content.clone()
+    }
+
+    fn a11y_role(&self) -> Role {
+        if self.masked {
+            Role::PasswordInput
+        } else if self.max_lines == 1 {
+            Role::TextInput
+        } else {
+            Role::MultilineTextInput
+        }
+    }
+
+    /// What a screen reader may read back: the text, or for a secret only the
+    /// marks the field paints in its place.
+    fn a11y_value(&self) -> String {
+        if self.masked {
+            MASK_GLYPH.repeat(self.content.len())
+        } else {
+            self.content.clone()
+        }
+    }
+
+    /// Assistive technology wrote the whole field (voice control, dictation).
+    /// It is an edit like typing: undo brings the old text back.
+    fn a11y_set_value(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = if self.max_lines == 1 {
+            text.replace(['\r', '\n'], " ")
+        } else {
+            text.to_owned()
+        };
+        self.last_edit = None;
+        self.replace_range(0..self.content.len(), &text, cx);
     }
 
     /// Whether an IME composition session is open. Submit-like handlers must
@@ -1127,6 +1159,32 @@ impl ComposerInput {
             return;
         }
         self.select_to(self.line_end(self.selected_range.end), cx)
+    }
+
+    /// Ctrl+A / Ctrl+E: the ends of the whole line, however it wraps, as in a
+    /// macOS text field or a shell. ⌘← / ⌘→ stop at the wrapped row's.
+    fn paragraph_start(&mut self, _: &ParagraphStart, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
+        let before = &self.content[..self.selected_range.start];
+        self.move_to(before.rfind('\n').map_or(0, |at| at + 1), cx);
+    }
+
+    fn paragraph_end(&mut self, _: &ParagraphEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
+        let from = self.selected_range.end;
+        let end = match self.content[from..].find('\n') {
+            Some(at) => {
+                // A CRLF ending stays whole: the Explorer keeps a file's own.
+                let line = &self.content[..from + at];
+                line.strip_suffix('\r').unwrap_or(line).len()
+            }
+            None => self.content.len(),
+        };
+        self.move_to(end, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -2397,6 +2455,8 @@ struct PrepaintState {
     /// Index of the first painted line number.
     number_first: usize,
     /// Gutter width, so the text paints to its right.
+    /// Behind the caret's line, while an editor with a gutter has focus.
+    line_wash: Option<PaintQuad>,
     gutter: Pixels,
 }
 
@@ -2546,7 +2606,7 @@ impl Element for TextElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let wrap_width = (wrap && bounds.size.width > px(0.)).then_some(bounds.size.width);
         let gutter_width = if gutter {
-            px(content.split('\n').count().to_string().len().max(3) as f32 * 7.0 + 16.0)
+            gutter_width(content.split('\n').count(), font_size)
         } else {
             px(0.)
         };
@@ -2737,6 +2797,21 @@ impl Element for TextElement {
         } else {
             0
         };
+        let current_line = gutter
+            .then(|| line_at_offset(&line_starts, &line_lens, cursor))
+            .flatten()
+            .map(|(i, _)| i);
+        // The line being edited, washed across the pane. A selection paints its
+        // own wash, so the two never stack.
+        let line_wash = current_line.filter(|_| sel.is_empty()).map(|i| {
+            fill(
+                Bounds::new(
+                    point(bounds.origin.x, bounds.origin.y + line_y[i] - scroll_offset),
+                    size(bounds.size.width, line_height),
+                ),
+                theme.overlay,
+            )
+        });
         let number_lines: Vec<WrappedLine> = if gutter && !lines.is_empty() {
             let last = (number_first + visible_rows + 1).min(lines.len());
             if number_first < last {
@@ -2745,11 +2820,33 @@ impl Element for TextElement {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut run = base.clone();
-                run.len = text.len();
                 run.color = theme.text_muted;
+                // The caret's own line number is read first; the rest are for
+                // looking up.
+                let mut runs = Vec::new();
+                let mut rest = text.len();
+                if let Some(line) = current_line.filter(|i| (number_first..last).contains(i)) {
+                    let before: usize = (number_first..line)
+                        .map(|i| (i + 1).to_string().len() + 1)
+                        .sum();
+                    let own = (line + 1).to_string().len();
+                    rest -= before + own;
+                    runs.push(TextRun {
+                        len: before,
+                        ..run.clone()
+                    });
+                    runs.push(TextRun {
+                        len: own,
+                        color: theme.text_primary,
+                        ..run.clone()
+                    });
+                }
+                run.len = rest;
+                runs.push(run);
+                runs.retain(|run| run.len > 0);
                 window
                     .text_system()
-                    .shape_text(text.into(), font_size, &[run], None, None)
+                    .shape_text(text.into(), font_size, &runs, None, None)
                     .map(|shaped| shaped.into_vec())
                     .unwrap_or_default()
             } else {
@@ -2789,6 +2886,7 @@ impl Element for TextElement {
             scrollbar,
             numbers: number_lines,
             number_first,
+            line_wash,
             gutter: gutter_width,
         }
     }
@@ -2818,6 +2916,7 @@ impl Element for TextElement {
         let selection = std::mem::take(&mut prepaint.selection);
         let caret = prepaint.caret.take();
         let scrollbar = prepaint.scrollbar.take();
+        let line_wash = prepaint.line_wash.take().filter(|_| focused);
         // Text lives right of the gutter and clips there, so a horizontal
         // scroll never slides the text under the line numbers.
         let text_bounds = Bounds {
@@ -2828,11 +2927,14 @@ impl Element for TextElement {
         // Clip everything to the element: wrapping keeps text inside, the
         // mask handles the scrolled state past `max_lines`.
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(wash) = line_wash {
+                window.paint_quad(wash);
+            }
             // Line numbers, right-aligned in the gutter (never x-scrolled).
             for (k, number) in prepaint.numbers.iter().enumerate() {
                 let i = prepaint.number_first + k;
                 if let Some(y) = prepaint.line_y.get(i).copied() {
-                    let x = bounds.origin.x + gutter - px(9.) - number.width();
+                    let x = bounds.origin.x + gutter - GUTTER_GAP - number.width();
                     if let Err(error) = number.paint(
                         point(x, bounds.origin.y + y - scroll),
                         line_height,
@@ -2885,6 +2987,16 @@ impl Element for TextElement {
     }
 }
 
+/// The room between a line number and its line.
+pub(crate) const GUTTER_GAP: Pixels = px(18.);
+
+/// The line-number column for a file of `lines` lines: room for three digits
+/// or more at the code size, and the gap on either side.
+pub(crate) fn gutter_width(lines: usize, font_size: Pixels) -> Pixels {
+    let digits = lines.to_string().len().max(3) as f32;
+    (font_size * 0.62 * digits + px(14.) + GUTTER_GAP).round()
+}
+
 /// Whether any of a form's fields is mid-composition.
 ///
 /// Confirm actions read [`ComposerInput::text`], which includes the preedit, so
@@ -2914,8 +3026,24 @@ impl Render for ComposerInput {
         // Transparent: the floating composer box in app.rs provides the
         // background/border; this is just the editable (auto-growing) area.
         let debug_selector = self.element_id.to_string();
+        let name = self.resolved_placeholder();
+        // Copied only while a screen reader is connected: this may be a file.
+        let value = window.is_a11y_active().then(|| self.a11y_value());
         div()
             .id(self.element_id.clone())
+            .role(self.a11y_role())
+            .when(!name.is_empty(), |el| {
+                el.aria_label(name.clone()).aria_placeholder(name)
+            })
+            .when_some(value, |el, value| el.aria_value(value))
+            .on_a11y_action(gpui::accesskit::Action::SetValue, {
+                let input = cx.weak_entity();
+                move |data, _, cx| {
+                    if let Some(gpui::accesskit::ActionData::Value(text)) = data {
+                        let _ = input.update(cx, |this, cx| this.a11y_set_value(text, cx));
+                    }
+                }
+            })
             .debug_selector(move || debug_selector)
             .flex_1()
             .min_w_0()
@@ -2941,6 +3069,8 @@ impl Render for ComposerInput {
             .on_action(cx.listener(Self::line_right))
             .on_action(cx.listener(Self::select_line_left))
             .on_action(cx.listener(Self::select_line_right))
+            .on_action(cx.listener(Self::paragraph_start))
+            .on_action(cx.listener(Self::paragraph_end))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::paste))
@@ -3975,6 +4105,109 @@ mod geometry_tests {
         );
     }
 
+    /// The Explorer keeps a file's CRLF endings: Ctrl+E stops before the pair,
+    /// so typing there cannot split it.
+    #[gpui::test]
+    fn ctrl_e_stops_before_a_crlf_ending(cx: &mut TestAppContext) {
+        let input = cx.update(|cx| {
+            cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
+            crate::bind_keys(cx);
+            cx.new(ComposerInput::new)
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Harness { input: input.clone() });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_text("abc\r\n\r\nxyz", cx);
+                input.focus(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        // Inside a line, at its end, between the pair, on an empty line, and
+        // on the last line, which has no ending.
+        for (from, end) in [(1, 3), (3, 3), (4, 3), (5, 5), (8, 10)] {
+            cx.update(|_, cx| input.update(cx, |input, cx| input.move_to(from, cx)));
+            cx.simulate_keystrokes("ctrl-e");
+            let caret = cx.update(|_, cx| input.read(cx).selected_range.clone());
+            assert_eq!(caret, end..end, "from {from}");
+        }
+        cx.update(|_, cx| input.update(cx, |input, cx| input.move_to(0, cx)));
+        cx.simulate_keystrokes("ctrl-e X");
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).text().to_string()),
+            "abcX\r\n\r\nxyz"
+        );
+    }
+
+    /// The Ctrl keys of a native macOS text field (issue #266), through the
+    /// app's own keymap.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn macos_control_keys_move_the_caret(cx: &mut TestAppContext) {
+        let input = cx.update(|cx| {
+            cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
+            crate::bind_keys(cx);
+            cx.new(ComposerInput::new)
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Harness { input: input.clone() });
+        cx.simulate_resize(size(px(500.), px(400.)));
+        let long = "word ".repeat(60);
+        let text = format!("abc\n{long}\nxyz");
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_text(&text, cx);
+                input.focus(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let caret =
+            |cx: &mut VisualTestContext| cx.update(|_, cx| input.read(cx).selected_range.clone());
+        let place = |at: Range<usize>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                input.update(cx, |input, cx| {
+                    input.move_to(at.start, cx);
+                    input.select_to(at.end, cx);
+                })
+            })
+        };
+
+        // The middle line wraps, and Ctrl+A / Ctrl+E still go to its own ends.
+        let (start, end) = (4, 4 + long.len());
+        place(150..150, cx);
+        assert_ne!(
+            cx.update(|_, cx| input.read(cx).line_start(150)),
+            start,
+            "the line wraps"
+        );
+        for _ in 0..2 {
+            cx.simulate_keystrokes("ctrl-a");
+            assert_eq!(caret(cx), start..start);
+        }
+        for _ in 0..2 {
+            cx.simulate_keystrokes("ctrl-e");
+            assert_eq!(caret(cx), end..end);
+        }
+        // From a selection, each leaves from its own side.
+        place(1..150, cx);
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(caret(cx), 0..0);
+        place(1..150, cx);
+        cx.simulate_keystrokes("ctrl-e");
+        assert_eq!(caret(cx), end..end);
+
+        place(2..2, cx);
+        cx.simulate_keystrokes("ctrl-b");
+        assert_eq!(caret(cx), 1..1);
+        cx.simulate_keystrokes("ctrl-f ctrl-f");
+        assert_eq!(caret(cx), 3..3);
+
+        place(1..1, cx);
+        cx.simulate_keystrokes("ctrl-n");
+        assert_eq!(caret(cx), 5..5);
+        cx.simulate_keystrokes("ctrl-p");
+        assert_eq!(caret(cx), 1..1);
+        assert_eq!(cx.update(|_, cx| input.read(cx).text().to_string()), text);
+    }
+
     /// A fixed-height harness: `with_fill(true)` needs a definite parent
     /// height to derive its visible row count from.
     struct EditorHarness {
@@ -4547,6 +4780,25 @@ mod geometry_tests {
                 !super::any_composing(cx, &[&title, &body]),
                 "the commit releases the form"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn assistive_technology_replaces_the_text_and_undo_restores_it(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let input = cx.new(|cx| ComposerInput::new(cx).with_text("a draft"));
+        let line = cx.new(|cx| ComposerInput::new(cx).with_max_lines(1));
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.a11y_set_value("one\ntwo", cx);
+                assert_eq!(input.text(), "one\ntwo");
+                input.undo(&Undo, window, cx);
+                assert_eq!(input.text(), "a draft");
+            });
+            line.update(cx, |line, cx| {
+                line.a11y_set_value("one\ntwo", cx);
+                assert_eq!(line.text(), "one two", "a one-line field stays one line");
+            });
         });
     }
 }

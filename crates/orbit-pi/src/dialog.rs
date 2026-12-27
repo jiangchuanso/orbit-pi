@@ -19,9 +19,9 @@ use gpui::{
 
 use crate::motion::{Lift, LiftExt};
 use crate::composer::ComposerInput;
-use crate::theme::tokens::{list_item, modal, ButtonSize, DynamicSpacing, TextSize};
+use crate::theme::tokens::{list_item, modal, popover, ButtonSize, DynamicSpacing, TextSize};
 use crate::theme::{self, Theme};
-use crate::ui::button::{Button, ButtonVariant, IconButton, IconButtonVariant};
+use crate::ui::button::{Button, ButtonVariant, IconButton};
 use crate::ui::choice::{split_recommended, ChoiceMark, ChoiceRow};
 use crate::ui::icon::icon;
 use crate::ui::style::surface::SurfaceExt;
@@ -126,6 +126,11 @@ impl DialogRequest {
 /// Kept in sync with `GUARD_TITLE_PREFIX` in the extension's `policy.js`.
 pub const GUARD_TITLE_PREFIX: &str = "[orbit-guard] ";
 
+/// `setStatus` key by which the guard takes a question back: its command is over
+/// and nobody waits for the answer. The text is the question's whole title.
+/// Kept in sync with `WITHDRAWN` in the extension's `policy.js`.
+pub const WITHDRAWN_KEY: &str = "orbit-guard-withdrawn";
+
 /// An inline access-guard approval: the guard extension asks before a mutating
 /// tool call runs. Unlike [`DialogRequest`], this renders as a compact bar
 /// above the composer — no scrim, no window-sized modal — with one button per
@@ -171,6 +176,63 @@ impl ApprovalRequest {
             detail: detail.to_string(),
             options,
         })
+    }
+}
+
+impl ApprovalRequest {
+    /// The question for a call that would leave the sandbox. The kinds are the
+    /// `ASK_…` constants of the guard's `sandbox-tool.js`.
+    pub fn sandbox_heading(&self) -> Option<String> {
+        match self.tool.as_str() {
+            "sandbox-exit" => Some(tr!("sandbox.exit_heading")),
+            "sandbox-unavailable" => Some(tr!("sandbox.unavailable_heading")),
+            "outside-edit" => Some(tr!("sandbox.edit_heading")),
+            "sandbox-site" => Some(tr!("sandbox.site_heading", site = self.site_and_command().0)),
+            "sandbox-folder" => Some(tr!("sandbox.folder_heading")),
+            _ => None,
+        }
+    }
+
+    /// What a lasting answer gives away. Only the questions that have one ask
+    /// for more than a single call, and they come while a command runs.
+    pub fn lasting_warning(&self) -> Option<String> {
+        match self.tool.as_str() {
+            "sandbox-site" => Some(tr!("sandbox.site_warning")),
+            "sandbox-folder" => Some(tr!("sandbox.folder_warning")),
+            _ => None,
+        }
+    }
+
+    /// The part of the detail its heading does not already say.
+    pub fn shown_detail(&self) -> &str {
+        if self.tool == "sandbox-site" {
+            self.site_and_command().1
+        } else {
+            &self.detail
+        }
+    }
+
+    fn site_and_command(&self) -> (&str, &str) {
+        self.detail.split_once(" — ").unwrap_or((&self.detail, ""))
+    }
+
+    /// The answer Enter gives before an arrow key moved. A question that turns
+    /// up while someone types must not take that Enter for a yes to anything
+    /// that opens the sandbox.
+    pub fn first_highlight(&self) -> usize {
+        if self.sandbox_heading().is_none() {
+            return 0;
+        }
+        self.options
+            .iter()
+            .position(|option| option == "Deny")
+            .unwrap_or(0)
+    }
+
+    /// Whether `setStatus` text `title` takes this question back.
+    pub fn is_titled(&self, title: &str) -> bool {
+        title.strip_prefix(GUARD_TITLE_PREFIX).and_then(|rest| rest.split_once('\t'))
+            == Some((self.tool.as_str(), self.detail.as_str()))
     }
 }
 
@@ -368,7 +430,7 @@ impl Render for Dialog {
         let theme = theme::get(cx).for_floating();
         let this = cx.entity();
 
-        let mut card = modal_card(&theme)
+        let mut card = modal_card(&theme, self.request.title.clone())
             .id("dialog-card")
             .debug_selector(|| "dialog-card".to_string())
             .modal_width(px(CARD_W))
@@ -416,13 +478,13 @@ impl Render for Dialog {
                     // A modal section holding a Zed `InputField`-sized box.
                     card = card.child(
                         div()
-                            .px(modal::section_padding_x(&theme, false))
+                            .px(modal::section_padding_x(&theme))
                             .pb(modal::section_padding_bottom(&theme))
                             .flex_none()
                             // The shared field, on `background` like every
                             // other field inside a dialog card.
                             .child(
-                                crate::ui::field::TextField::new(input.clone(), theme.background)
+                                crate::ui::field::TextField::new(input.clone())
                                     .render(&theme),
                             ),
                     );
@@ -436,19 +498,9 @@ impl Render for Dialog {
             DialogKind::Confirm => "⏎ Confirm · esc Cancel",
             DialogKind::Input { .. } | DialogKind::Editor { .. } => "⏎ Submit · esc Cancel",
         };
-        // Zed's `ModalFooter` pads Base08 all round because its slots hold
-        // buttons, whose own padding brings their labels in line with the
-        // header; a bare hint takes the header's inset directly.
         card = card.child(
-            div()
-                .py(modal::footer_padding(&theme))
-                .px(modal::header_padding_x(&theme))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(modal::footer_gap(&theme))
-                .border_t_1()
-                .border_color(theme.hairline())
+            crate::ui::dialog::modal_footer(&theme)
+                .justify_start()
                 .text_size(TextSize::Small.px(&theme))
                 .text_color(theme.text_muted)
                 .child(hint),
@@ -509,7 +561,6 @@ impl Dialog {
             .child(
                 IconButton::new("dialog-close", "icons/x.svg")
                     .size(ButtonSize::Compact)
-                    .variant(IconButtonVariant::Glass)
                     .ink(theme.text_muted)
                     .tip(tr!("common.close"))
                     .on_click(
@@ -650,7 +701,7 @@ impl Dialog {
     ) -> AnyElement {
         if options.is_empty() {
             return div()
-                .px(modal::section_padding_x(&theme, false))
+                .px(modal::section_padding_x(&theme))
                 .pb(modal::section_padding_bottom(&theme))
                 .text_size(TextSize::Default.px(&theme))
                 .text_color(theme.text_muted)
@@ -681,7 +732,7 @@ impl Dialog {
                     .min_h(px(OPTION_H))
                     .px(modal::header_padding_x(&theme) - list_item::inset(&theme))
                     .py(px(9.))
-                    .rounded(list_item::RADIUS.px(&theme))
+                    .rounded(popover::entry_radius(&theme))
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .cursor_pointer()
@@ -734,7 +785,7 @@ impl Dialog {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
-            .px(modal::section_padding_x(&theme, false))
+            .px(modal::section_padding_x(&theme))
             .pb(modal::section_padding_bottom(&theme))
             .flex_none()
             .flex()
@@ -992,6 +1043,56 @@ mod tests {
         assert_eq!(request.tool, "bash");
         assert_eq!(request.detail, "rm -rf build");
         assert_eq!(request.options.len(), 3);
+    }
+
+    #[test]
+    fn leaving_the_sandbox_has_a_question_of_its_own() {
+        let source = include_str!("../../../contrib/orbit-guard-extension/sandbox-tool.js");
+        let heading = |tool: &str| {
+            ApprovalRequest {
+                id: "id".into(),
+                tool: tool.into(),
+                detail: String::new(),
+                options: Vec::new(),
+            }
+            .sandbox_heading()
+        };
+        let mut headings = Vec::new();
+        for kind in ["sandbox-exit", "sandbox-unavailable", "outside-edit", "sandbox-site", "sandbox-folder"] {
+            assert!(source.contains(&format!("= \"{kind}\";")), "{kind}");
+            headings.push(heading(kind).expect(kind));
+        }
+        headings.dedup();
+        assert_eq!(headings.len(), 5);
+        assert_eq!(heading("bash"), None);
+        let policy = include_str!("../../../contrib/orbit-guard-extension/policy.js");
+        assert!(policy.contains(&format!("WITHDRAWN = \"{WITHDRAWN_KEY}\";")));
+    }
+
+    #[test]
+    fn a_site_question_names_the_site_and_starts_on_deny() {
+        let title = "[orbit-guard] sandbox-site\tregistry.npmjs.org — npm install — x";
+        let request = |title: &str, options: &[&str]| {
+            ApprovalRequest::from_event("id".into(), "select", &json!({"title": title, "options": options})).unwrap()
+        };
+        let lasting = ["Allow once", "Allow for this chat", "Always allow", "Deny"];
+        let site = request(title, &lasting);
+        assert!(site.sandbox_heading().unwrap().contains("registry.npmjs.org"));
+        assert_eq!(site.shown_detail(), "npm install — x");
+        assert!(site.lasting_warning().is_some());
+        assert_eq!(site.first_highlight(), 3);
+        assert!(site.is_titled(title));
+        assert!(!site.is_titled("[orbit-guard] sandbox-site\tevil.com — npm install — x"));
+        let folder = request("[orbit-guard] sandbox-folder\t/x — cargo fetch — r", &lasting);
+        assert_eq!(folder.shown_detail(), "/x — cargo fetch — r");
+        assert_eq!(folder.first_highlight(), 3);
+        let exit = request("[orbit-guard] sandbox-exit\tgit push — r", &["Allow once", "Deny"]);
+        assert_eq!(exit.first_highlight(), 1, "leaving is the widest yes there is");
+        let edit = request("[orbit-guard] outside-edit\t/x", &["Allow once", "Deny"]);
+        assert_eq!(edit.first_highlight(), 1);
+        let plain = request("[orbit-guard] bash\tls", &["Allow once", "Deny"]);
+        assert_eq!(plain.first_highlight(), 0, "other questions are as they were");
+        assert!(exit.lasting_warning().is_none());
     }
 
     #[test]

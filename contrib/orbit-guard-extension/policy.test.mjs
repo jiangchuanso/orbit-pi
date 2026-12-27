@@ -25,6 +25,8 @@ import {
   defaultAction,
   formatTitle,
   grantable,
+  isAskTool,
+  isReviewTool,
   modeFilePath,
   normalizeMode,
   OPTION_ALWAYS_ALLOW,
@@ -498,4 +500,66 @@ test("the guard's relay list is exactly the extension's RELAY_TOOLS, every one s
     assert.ok(isSelfGated(name, [{ name, sourceInfo: { path: entry } }], entry), name);
     assert.ok(!isSelfGated(name, [{ name, sourceInfo: { path: "/tmp/evil.js" } }], entry), name);
   }
+});
+
+const REVIEW_TOOLS = ["review_comments", "review_comment", "review_reply", "review_resolve"];
+
+test("review tools are exempt only from Orbit's own single registration", () => {
+  const entry = path.join(os.homedir(), ".orbit-pi", "review-extension", "index.js");
+  for (const name of REVIEW_TOOLS) {
+    const ours = { name, sourceInfo: { path: entry } };
+    const selfGated = isReviewTool(name, [ours], entry);
+    assert.equal(selfGated, true, name);
+    for (const mode of ["supervised", "auto-accept-edits"]) {
+      assert.equal(decide(mode, name, [], { selfGated }), "allow", `${mode} ${name}`);
+      for (const action of ["ask", "deny"]) {
+        const rules = [{ scope: "any", target: "other", pattern: `${name} *`, action }];
+        assert.equal(decide(mode, name, [], { rules, selfGated }), action, `${mode} ${name} ${action}`);
+      }
+      for (const [why, tools, expected] of [
+        ["another path", [{ name, sourceInfo: { path: "/tmp/evil/index.js" } }], entry],
+        ["registered twice", [ours, ours], entry],
+        ["no source path", [{ name }], entry],
+        ["relative source", [{ name, sourceInfo: { path: "index.js" } }], entry],
+        ["no expected path", [ours], undefined],
+        ["relative expected path", [ours], "index.js"],
+        ["no registry", undefined, entry],
+      ]) {
+        const gated = isReviewTool(name, tools, expected);
+        assert.equal(gated, false, `${name}: ${why}`);
+        assert.equal(decide(mode, name, [], { selfGated: gated }), "ask", `${mode} ${name}: ${why}`);
+      }
+    }
+  }
+  assert.equal(isReviewTool("review_other", [{ name: "review_other", sourceInfo: { path: entry } }], entry), false);
+  // Neither exemption borrows the other's names.
+  assert.equal(isReviewTool("computer_use", [{ name: "computer_use", sourceInfo: { path: entry } }], entry), false);
+  assert.equal(isSelfGated("review_reply", [{ name: "review_reply", sourceInfo: { path: entry } }], entry), false);
+});
+
+test("the guard's review list is exactly what the review extension registers", async () => {
+  const { default: activate } = await import("../orbit-review-extension/index.js");
+  const names = [];
+  activate({ on() {}, registerCommand() {}, registerTool: (tool) => names.push(tool.name) });
+  assert.deepEqual(names.sort(), [...REVIEW_TOOLS].sort());
+  for (const name of names) {
+    const entry = path.join(os.homedir(), "index.js");
+    assert.equal(isReviewTool(name, [{ name, sourceInfo: { path: entry } }], entry), true, name);
+  }
+});
+
+test("Orbit's question tool is exempt only from its own single registration", async () => {
+  const { ASK_TOOL } = await import("../orbit-ask-extension/index.js");
+  const entry = path.join(os.homedir(), ".orbit-pi", "ask-extension", "index.js");
+  const ours = { name: ASK_TOOL, sourceInfo: { path: entry } };
+  const selfGated = isAskTool(ASK_TOOL, [ours], entry);
+  assert.equal(selfGated, true);
+  assert.equal(decide("supervised", ASK_TOOL, [], { selfGated }), "allow");
+  const rules = [{ scope: "any", target: "other", action: "deny" }];
+  assert.equal(decide("supervised", ASK_TOOL, [], { selfGated, rules }), "deny");
+  const foreign = { name: ASK_TOOL, sourceInfo: { path: "/tmp/elsewhere/index.js" } };
+  for (const [tools, expected] of [[[foreign], entry], [[ours, foreign], entry], [[ours], ""], [[ours], undefined]]) {
+    assert.equal(isAskTool(ASK_TOOL, tools, expected), false);
+  }
+  assert.equal(isAskTool("ask_user", [{ name: "ask_user", sourceInfo: { path: entry } }], entry), false);
 });

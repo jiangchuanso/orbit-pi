@@ -57,6 +57,11 @@ X11 and Wayland event-loop changes.
   for inline code (#168). Round and pad only matching background colours at
   paint time. Other runs keep rectangular backgrounds; glyphs do not move.
 
+### Images
+
+- `src/assets.rs`: `RenderImage::render_size` is public. An SVG's bitmap is
+  larger than the image, and Orbit lays images out before they paint.
+
 ### Scrolling
 
 - `src/elements/div.rs`: `shift_wheel_to_horizontal()` lets nested scrollers
@@ -79,6 +84,27 @@ X11 and Wayland event-loop changes.
   `Interactivity::group_hover_style` public. `orbit-pi`'s `motion/group.rs`
   reads a control's group name and replaces a child's one-frame group style
   with the control's own fade. No behaviour changes in GPUI itself.
+
+### Accessibility
+
+Orbit names its controls (`crates/orbit-pi/src/ui/a11y.rs`); these patches make
+the tree complete without a role or label at every call site.
+
+- `src/window.rs`, `src/window/a11y.rs`: `Window::report_text_to_a11y` (public,
+  for custom text elements) adds painted text as a `Label`. Text inside a
+  `Label` is skipped; inside a `Heading` it becomes the heading's name.
+  `transact` rewinds nodes when a prepaint is retried, or they appear twice.
+- `src/elements/text.rs`: text elements report themselves.
+- `src/elements/div.rs`, `src/element.rs`: a keyed element with a click
+  listener, or a pointing-hand cursor and a mouse press listener, is a `Button`
+  unless it says otherwise (`Element::a11y_role_is_implied`). An implied button
+  that holds other controls becomes a `Group`, because a screen reader treats a
+  button as one stop. Control roles that act on mouse down or up advertise
+  `Click`.
+- `src/window/a11y/debug.rs`: the JSON dump includes `disabled`, `modal` and
+  `live`.
+- `src/app/test_context.rs`, `src/platform/test/window.rs`:
+  `simulate_accessibility_action`.
 
 ### Windows linking
 
@@ -113,7 +139,7 @@ X11 and Wayland event-loop changes.
 Compare each tree with its matching `~/.cargo/registry/src/*/<crate>-0.3.0`
 source (adjust the version on upgrade). Include newly added files, not just
 changes to existing files. Run the app tests with `glass`, `background_chip`,
-`inline_code_chip` and `shift_wheel` as separate filters.
+`inline_code_chip`, `shift_wheel` and `a11y` as separate filters.
 
 On macOS Metal, check that glass blurs both wallpaper and overlapping content;
 other renderers should retain plain translucent fills. On Windows, check the

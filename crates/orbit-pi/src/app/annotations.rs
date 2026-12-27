@@ -6,7 +6,7 @@
 use super::*;
 use crate::annotation::{Quote, QuoteSource, MAX_ANNOTATIONS};
 use crate::theme::tokens::{ButtonSize, DynamicSpacing, IconSize, Radius, TextSize};
-use crate::ui::button::{IconButton, IconButtonVariant};
+use crate::ui::button::{IconButton};
 use crate::ui::prelude::*;
 
 /// One quoted passage waiting in the composer.
@@ -238,7 +238,6 @@ impl OrbitApp {
                     icon("icons/x.svg", IconSize::XSmall.px(&theme), theme.text_muted),
                 )
                 .size(ButtonSize::Compact)
-                .variant(IconButtonVariant::Glass)
                 .tip(tr!("composer.annotation_remove"))
                 .on_mouse_up(
                     &theme,
@@ -310,7 +309,7 @@ impl OrbitApp {
 /// composer's frost shows through it; where nothing frosts it is the opaque
 /// `surface_elevated` step it always was. It never asks for a blur of its own:
 /// glass is not stacked on glass.
-fn quote_card_face(theme: Theme) -> Hsla {
+pub(super) fn quote_card_face(theme: Theme) -> Hsla {
     theme.control_face(theme.surface_elevated)
 }
 

@@ -16,6 +16,8 @@ use std::process::Command;
 
 use serde::{Deserialize, Deserializer};
 
+use crate::auto_fix::{Author, Said, Thread};
+
 /// Environment override for the `gh` binary, mirroring `PI_BIN`.
 pub const GH_BIN_ENV: &str = "GH_BIN";
 
@@ -544,342 +546,22 @@ fn parse_json<T: serde::de::DeserializeOwned>(out: &str) -> Result<T, String> {
     serde_json::from_str(out).map_err(|err| tr!("git_panel.gh_json_error", error = err))
 }
 
-// ── GitHub HTML → Markdown ───────────────────────────────────────────
-
-/// GitHub stores Dependabot/Renovate bodies (and some comments and reviews)
-/// with raw HTML: `<details>`, `<summary>`, `<ul>`, `<li>`, `<a href>`,
-/// `<h2>`, `<code>`, `<em>`, `<blockquote>`, `<br>`. Orbit's Markdown
-/// renderer prints unknown tags literally, so convert the common GitHub HTML
-/// to Markdown before it reaches the transcript renderer. Raw `<img>` tags
-/// become Markdown images, which the renderer already understands.
-pub fn markdown_body(raw: &str) -> String {
-    if !looks_like_html(raw) {
-        return raw.to_string();
-    }
-    let (protected, code, marker) = protect_markdown_code(raw);
-    let mut result = decode_entities(&collapse_blank_lines(&normalize_html(&protected)));
-    for (index, original) in code.iter().enumerate() {
-        result = result.replace(&format!("{marker}{index}END"), original);
-    }
-    result
-}
-
-/// Hide Markdown code from the HTML converter, including entity decoding.
-fn protect_markdown_code(raw: &str) -> (String, Vec<&str>, String) {
-    let mut marker = "ORBITCODETOKEN".to_string();
-    while raw.contains(&marker) {
-        marker.push('X');
-    }
-    let mut output = String::with_capacity(raw.len());
-    let mut code = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    let mut indented_code = false;
-    for line in raw.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let trimmed = content.trim_start_matches(' ');
-        let indent = content.len() - trimmed.len();
-        let first = trimmed.as_bytes().first().copied();
-        let run = first.map_or(0, |ch| trimmed.bytes().take_while(|&b| b == ch).count());
-        let fence_line = indent <= 3 && matches!(first, Some(b'`' | b'~')) && run >= 3;
-        let in_fence = fence.is_some();
-        if let Some((ch, length)) = fence {
-            if fence_line && first == Some(ch) && run >= length && trimmed[run..].trim().is_empty()
-            {
-                fence = None;
-            }
-        } else if fence_line {
-            fence = Some((first.unwrap_or_default(), run));
-        }
-        let indented = content.starts_with("    ") || content.starts_with('\t');
-        indented_code = indented || (indented_code && content.trim().is_empty());
-        if in_fence || fence.is_some() || fence_line || indented_code {
-            output.push_str(&format!("{marker}{}END", code.len()));
-            code.push(content);
-        } else {
-            let mut rest = content;
-            while let Some(start) = rest.find('`') {
-                output.push_str(&rest[..start]);
-                let ticks = rest[start..].bytes().take_while(|&b| b == b'`').count();
-                let delimiter = "`".repeat(ticks);
-                let after = start + ticks;
-                if let Some(end) = rest[after..].find(&delimiter) {
-                    let end = after + end + ticks;
-                    output.push_str(&format!("{marker}{}END", code.len()));
-                    code.push(&rest[start..end]);
-                    rest = &rest[end..];
-                } else {
-                    output.push_str(&rest[start..]);
-                    rest = "";
-                    break;
-                }
-            }
-            output.push_str(rest);
-        }
-        if line.ends_with('\n') {
-            output.push('\n');
-        }
-    }
-    (output, code, marker)
-}
-
-/// A body needs normalization only when it actually carries an HTML tag, not
-/// when prose merely mentions `<something>` — a tag is `<` + a letter or `/`.
-fn looks_like_tag_at(text: &str, at: usize) -> bool {
-    text[at + 1..]
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!')
-}
-
-fn looks_like_html(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    (0..bytes.len().saturating_sub(1)).any(|i| bytes[i] == b'<' && looks_like_tag_at(text, i))
-}
-
-/// One parsed tag: its lowercase name, whether it closes, and its raw body
-/// (`href="…" src="…" …`), with `rest` pointing past the `>`.
-fn take_tag(mut rest: &str) -> Option<(String, bool, &str, &str)> {
-    rest = rest.strip_prefix('<')?;
-    let end = rest.find('>')?;
-    let inner = &rest[..end];
-    let after = &rest[end + 1..];
-    let (closing, inner) = match inner.strip_prefix('/') {
-        Some(inner) => (true, inner.trim_start()),
-        None => (false, inner.trim()),
-    };
-    let name_len = inner
-        .find(|c: char| c.is_ascii_whitespace() || c == '/')
-        .unwrap_or(inner.len());
-    Some((
-        inner[..name_len].to_ascii_lowercase(),
-        closing,
-        inner[name_len..].trim(),
-        after,
-    ))
-}
-
-/// The value of one attribute in a tag body (`href="…"` or `href='…'`),
-/// matched case-insensitively. Values are extracted from the original body by
-/// byte offset whenever lowercasing preserves length (true for ASCII HTML);
-/// otherwise the exact-case scan covers real GitHub markup.
-fn tag_attr(body: &str, name: &str) -> Option<String> {
-    // `to_ascii_lowercase` is byte-length preserving, so offsets map one to
-    // one onto the original body.
-    let lower = body.to_ascii_lowercase();
-    tag_attr_exact(&lower, name).map(|value| {
-        let start = value.as_ptr() as usize - lower.as_ptr() as usize;
-        body[start..start + value.len()].to_string()
-    })
-}
-
-fn tag_attr_exact<'a>(body: &'a str, name: &str) -> Option<&'a str> {
-    let mut search_from = 0;
-    while let Some(at) = body[search_from..].find(name) {
-        let at = search_from + at;
-        let after_name = at + name.len();
-        let rest = body[after_name..].trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            search_from = after_name;
-            continue;
-        };
-        let rest = rest.trim_start();
-        let quote = rest.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            search_from = after_name;
-            continue;
-        }
-        let content = &rest[quote.len_utf8()..];
-        let end = content.find(quote)?;
-        return Some(&content[..end]);
-    }
-    None
-}
-
-/// Find the matching `</name>` for a tag opened at `rest`, honoring nesting of
-/// the same tag. Returns (inner, after-close) or the whole rest when unclosed.
-/// The scan steps byte by byte but only ever *slices* at ASCII `<`, which is
-/// always a char boundary even in bodies with multi-byte characters.
-fn take_until_close<'a>(rest: &'a str, name: &str) -> (&'a str, &'a str) {
-    let open = format!("<{name}");
-    let close = format!("</{name}");
-    let lower = rest.to_ascii_lowercase();
-    let mut depth = 1usize;
-    let mut at = 0;
-    while at < lower.len() {
-        if lower.as_bytes()[at] != b'<' {
-            at += 1;
-            continue;
-        }
-        let tail = &lower[at..];
-        if tail.starts_with(&close) {
-            depth -= 1;
-            if depth == 0 {
-                let close_end = tail.find('>').map(|e| at + e + 1).unwrap_or(lower.len());
-                return (&rest[..at], &rest[close_end..]);
-            }
-            at += close.len();
-        } else if tail.starts_with(&open) {
-            depth += 1;
-            at += open.len();
-        } else {
-            at += 1;
-        }
-    }
-    (rest, "")
-}
-
-/// The recursive normalizer. Paired inline containers (a/code/em/strong and
-/// h1–h4/summary) wrap their inner, already-normalized content; block tags
-/// contribute newlines; unknown tags are dropped and their text kept.
-fn normalize_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let Some(open) = rest
-            .match_indices('<')
-            .map(|(index, _)| index)
-            .find(|&index| looks_like_tag_at(rest, index))
-        else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..open]);
-        rest = &rest[open..];
-        let tag_start = rest;
-        let Some((name, closing, body, after)) = take_tag(rest) else {
-            // A lone '<' with no '>' is prose, not markup.
-            out.push('<');
-            rest = &rest[1..];
-            continue;
-        };
-        rest = after;
-        if closing {
-            if matches!(
-                name.as_str(),
-                "p" | "ul" | "ol" | "blockquote" | "div" | "section"
-            ) {
-                out.push('\n');
-            } else if !matches!(name.as_str(), "li" | "details") {
-                out.push_str(&tag_start[..tag_start.len() - after.len()]);
-            }
-            continue;
-        }
-        match name.as_str() {
-            "a" => {
-                let href = tag_attr(body, "href").unwrap_or_default();
-                let (inner, after) = take_until_close(rest, "a");
-                let inner = normalize_html(inner);
-                if href.is_empty() {
-                    out.push_str(&inner);
-                } else {
-                    out.push_str(&format!("[{}]({})", inner.trim(), href));
-                }
-                rest = after;
-            }
-            "code" | "em" | "i" | "strong" | "b" => {
-                let (inner, after) = take_until_close(rest, &name);
-                let inner = normalize_html(inner);
-                let marks = if name == "code" {
-                    "`"
-                } else if matches!(name.as_str(), "em" | "i") {
-                    "*"
-                } else {
-                    "**"
-                };
-                out.push_str(marks);
-                out.push_str(inner.trim());
-                out.push_str(marks);
-                rest = after;
-            }
-            "h1" | "h2" | "h3" | "h4" | "summary" => {
-                let (inner, after) = take_until_close(rest, &name);
-                let inner = normalize_html(inner);
-                let hashes = "#".repeat(name.trim_start_matches('h').parse().unwrap_or(2).max(2));
-                if name == "summary" {
-                    out.push_str(&format!("\n\n**{}**\n\n", inner.trim()));
-                } else {
-                    out.push_str(&format!("\n\n{hashes} {}\n\n", inner.trim()));
-                }
-                rest = after;
-            }
-            "img" => {
-                let src = tag_attr(body, "src").unwrap_or_default();
-                let alt = tag_attr(body, "alt").unwrap_or_default();
-                if !src.is_empty() {
-                    out.push_str(&format!("\n\n![{}]({})\n\n", alt, src));
-                }
-            }
-            "br" => out.push('\n'),
-            "hr" => out.push_str("\n\n---\n\n"),
-            "li" => out.push_str("\n- "),
-            "p" | "ul" | "ol" | "blockquote" | "details" | "div" | "section" => {
-                out.push('\n');
-            }
-            _ => out.push_str(&tag_start[..tag_start.len() - after.len()]),
-        }
-    }
-    out
-}
-
-/// Decode the handful of entities GitHub actually emits in bodies.
-fn decode_entities(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-}
-
-/// Normalization can introduce blank runs and dangling list markers (a `<li>`
-/// whose text sits inside a nested `<p>`). Collapse 3+ newlines to 2 and
-/// reattach a lone `-` line to the content that follows it.
-fn collapse_blank_lines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut blank = false;
-    let mut dangling_item = false;
-    for line in text.split('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            blank = !out.is_empty();
-            continue;
-        }
-        if trimmed == "-" {
-            dangling_item = true;
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-            if blank {
-                out.push('\n');
-            }
-        }
-        if dangling_item {
-            out.push_str("- ");
-            dangling_item = false;
-        }
-        blank = false;
-        out.push_str(line);
-    }
-    out
-}
-
 /// Normalize every Markdown-carrying field of a fetched issue.
 fn normalize_issue(issue: &mut GhIssue) {
-    issue.body = markdown_body(&issue.body);
+    issue.body = crate::gh_html::markdown_body(&issue.body);
     for comment in &mut issue.comments {
-        comment.body = markdown_body(&comment.body);
+        comment.body = crate::gh_html::markdown_body(&comment.body);
     }
 }
 
 /// Normalize every Markdown-carrying field of a fetched pull request.
 fn normalize_pull(pull: &mut GhPull) {
-    pull.body = markdown_body(&pull.body);
+    pull.body = crate::gh_html::markdown_body(&pull.body);
     for comment in &mut pull.comments {
-        comment.body = markdown_body(&comment.body);
+        comment.body = crate::gh_html::markdown_body(&comment.body);
     }
     for review in &mut pull.reviews {
-        review.body = markdown_body(&review.body);
+        review.body = crate::gh_html::markdown_body(&review.body);
     }
 }
 
@@ -1150,6 +832,19 @@ impl GhPull {
     /// The overall CI state, or `None` when the PR has no checks.
     pub fn checks_summary(&self) -> Option<CheckBucket> {
         checks_rollup(&self.checks)
+    }
+
+    /// How many checks are done without a failure, and how many there are. A
+    /// skipped check counts as done, as it does on GitHub.
+    pub fn checks_progress(&self) -> (usize, usize) {
+        let done = self
+            .checks
+            .iter()
+            .filter(|check| {
+                matches!(check.bucket_kind(), CheckBucket::Passed | CheckBucket::Skipped)
+            })
+            .count();
+        (done, self.checks.len())
     }
 }
 
@@ -1856,7 +1551,8 @@ pub fn parse_pr_diff(raw: &str) -> Vec<PrDiffFile> {
             continue;
         }
         let Some(file) = files.last_mut() else { continue };
-        if let Some(side) = line.strip_prefix("+++ ") {
+        // Inside a hunk this is the added line `++ x`.
+        if let Some(side) = line.strip_prefix("+++ ").filter(|_| !in_hunk) {
             let side = if side.starts_with('"') {
                 unquote_git_path(side)
             } else {
@@ -2090,6 +1786,109 @@ pub fn parse_review_thread_page(raw: &str) -> Result<(Vec<ReviewThread>, Option<
         })
         .collect();
     Ok((threads, next))
+}
+
+const FEEDBACK_QUERY: &str = "query($url:URI!,$after:String){resource(url:$url){... on PullRequest{reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{isResolved path line originalLine comments(last:30){nodes{id author{__typename login} authorAssociation viewerDidAuthor body}}}} latestOpinionatedReviews(first:50,writersOnly:true){nodes{id state author{__typename login} viewerDidAuthor body}}}}}";
+
+/// What Auto-fix may act on in the pull request at `url`: its unresolved
+/// review threads, and the text of reviews that still ask for changes, with
+/// who wrote each. `may_write` says whether a login can push there.
+pub fn review_feedback(
+    url: &str,
+    mut may_write: impl FnMut(&str) -> bool,
+) -> Result<Vec<Thread>, String> {
+    let query = format!("query={FEEDBACK_QUERY}");
+    let url = format!("url={url}");
+    let mut threads = Vec::new();
+    let mut after: Option<String> = None;
+    for page in 0..MAX_REVIEW_THREAD_PAGES {
+        let after_field = after.as_ref().map(|cursor| format!("after={cursor}"));
+        let mut args = vec!["api", "graphql", "-f", &query, "-f", &url];
+        if let Some(field) = after_field.as_deref() {
+            args.extend(["-f", field]);
+        }
+        let raw = run(&std::env::temp_dir(), &args)?;
+        // Every page repeats the reviews.
+        let (found, next) = parse_feedback_page(&raw, page == 0, &mut may_write)?;
+        threads.extend(found);
+        match next {
+            Some(cursor) => after = Some(cursor),
+            None => return Ok(threads),
+        }
+    }
+    Err(tr!("git_panel.review_threads_truncated"))
+}
+
+fn parse_feedback_page(
+    raw: &str,
+    reviews: bool,
+    may_write: &mut impl FnMut(&str) -> bool,
+) -> Result<(Vec<Thread>, Option<String>), String> {
+    let value: serde_json::Value = parse_json(raw)?;
+    let pull = &value["data"]["resource"];
+    let list = |value: &serde_json::Value| value["nodes"].as_array().cloned().unwrap_or_default();
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    let mut said = |node: &serde_json::Value, writer: bool| {
+        let login = node["author"]["login"].as_str().unwrap_or("ghost");
+        let trusted = matches!(
+            node["authorAssociation"].as_str(),
+            Some("OWNER" | "MEMBER" | "COLLABORATOR")
+        );
+        Said {
+            id: text(&node["id"]),
+            author: if node["viewerDidAuthor"] == true {
+                Author::Me
+            } else if node["author"]["__typename"] == "Bot" {
+                Author::Bot
+            // A member of the organization may still only read this repository.
+            } else if writer || trusted && may_write(login) {
+                Author::Writer
+            } else {
+                Author::Other
+            },
+            login: login.to_string(),
+            body: text(&node["body"]),
+        }
+    };
+    let mut threads: Vec<Thread> = list(&pull["reviewThreads"])
+        .iter()
+        .filter(|node| node["isResolved"] != true)
+        .map(|node| {
+            let path = text(&node["path"]);
+            Thread {
+                place: match node["line"].as_u64().or_else(|| node["originalLine"].as_u64()) {
+                    Some(line) => format!("{path}:{line}"),
+                    None => path,
+                },
+                comments: list(&node["comments"]).iter().map(|node| said(node, false)).collect(),
+            }
+        })
+        .collect();
+    if reviews {
+        for review in list(&pull["latestOpinionatedReviews"]) {
+            let asks = review["state"] == "CHANGES_REQUESTED";
+            if asks && review["body"].as_str().is_some_and(|body| !body.trim().is_empty()) {
+                // The query only returns reviews by people who can write.
+                threads.push(Thread { place: String::new(), comments: vec![said(&review, true)] });
+            }
+        }
+    }
+    let info = &pull["reviewThreads"]["pageInfo"];
+    let next = info["endCursor"].as_str().filter(|_| info["hasNextPage"] == true);
+    Ok((threads, next.map(str::to_string)))
+}
+
+/// Whether `login` can push to the repository. Not known counts as no.
+pub fn can_write(owner: &str, name: &str, login: &str) -> bool {
+    let endpoint = format!("repos/{owner}/{name}/collaborators/{login}/permission");
+    run(&std::env::temp_dir(), &["api", &endpoint, "--jq", ".permission"])
+        .is_ok_and(|permission| matches!(permission.as_str(), "admin" | "write"))
+}
+
+/// The pull request at `url`, with the commit its checks belong to.
+pub fn pull_at(url: &str) -> Result<GhPull, String> {
+    let fields = format!("headRefOid,{PR_LIST_FIELDS}");
+    parse_json(&run(&std::env::temp_dir(), &["pr", "view", url, "--json", &fields])?)
 }
 
 // ── GitHub Actions runs ─────────────────────────────────────────────────
@@ -2669,6 +2468,29 @@ mod tests {
         assert!(files[1].lines.is_empty(), "a binary file has no text lines");
     }
 
+    /// With their marker, `-- x` and `++ x` look like a file's header lines.
+    #[test]
+    fn pr_diff_keeps_changed_lines_that_look_like_headers() {
+        let raw = "diff --git a/a.sql b/a.sql\n--- a/a.sql\n+++ b/a.sql\n@@ -1,2 +1,3 @@\n--- old\n+++ b/new\n+next\n keep\ndiff --git a/b.sql b/b.sql\n--- a/b.sql\n+++ b/b.sql\n@@ -1 +1 @@\n-x\n+y\n";
+        let files = super::parse_pr_diff(raw);
+        let paths: Vec<_> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["a.sql", "b.sql"]);
+        let rows: Vec<_> = files[0].lines[1..]
+            .iter()
+            .map(|line| (line.old_line, line.new_line, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some(1), None, "-- old"),
+                (None, Some(1), "++ b/new"),
+                (None, Some(2), "next"),
+                (Some(2), Some(3), "keep"),
+            ]
+        );
+        assert_eq!(files[1].lines.len(), 3, "its header is no change");
+    }
+
     #[test]
     fn pr_diff_caps_long_files() {
         let mut raw = String::from("diff --git a/x b/x\n+++ b/x\n@@ -0,0 +1,700 @@\n");
@@ -2780,6 +2602,60 @@ mod tests {
         assert!(names("https://github.com/me/orbit", 5).is_empty());
         assert!(names("git@github.com:me/orbit.git", 5).is_empty());
         assert_eq!(repos[2].name(), "Orbit-site");
+    }
+
+    #[test]
+    fn feedback_says_who_wrote_each_comment() {
+        use crate::auto_fix::Author::*;
+        let comment = |id: &str, kind: &str, login: &str, role: &str, me: bool| {
+            serde_json::json!({
+                "id": id, "author": {"__typename": kind, "login": login},
+                "authorAssociation": role, "viewerDidAuthor": me, "body": "b",
+            })
+        };
+        let review = |state: &str, body: &str| {
+            serde_json::json!({
+                "id": "r", "state": state, "viewerDidAuthor": false, "body": body,
+                "author": {"__typename": "User", "login": "ann"},
+            })
+        };
+        let raw = serde_json::json!({"data": {"resource": {
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": true, "endCursor": "next"},
+                "nodes": [
+                    {"isResolved": true, "path": "a.rs", "line": 1, "comments": {"nodes": [
+                        comment("0", "User", "ann", "MEMBER", false)]}},
+                    {"isResolved": false, "path": "b.rs", "line": null, "originalLine": 4,
+                     "comments": {"nodes": [
+                        comment("1", "User", "ann", "MEMBER", false),
+                        comment("2", "User", "reader", "MEMBER", false),
+                        comment("3", "User", "stranger", "NONE", false),
+                        comment("4", "Bot", "greptile-apps", "NONE", false),
+                        comment("5", "User", "me", "OWNER", true),
+                        {"id": "6", "author": null, "authorAssociation": "NONE", "body": "b"}]}},
+                ],
+            },
+            "latestOpinionatedReviews": {"nodes": [
+                review("CHANGES_REQUESTED", "Split this"),
+                review("CHANGES_REQUESTED", " "),
+                review("APPROVED", "Nice")]},
+        }}})
+        .to_string();
+        let mut asked = Vec::new();
+        let mut may_write = |login: &str| {
+            asked.push(login.to_string());
+            login == "ann"
+        };
+        let (threads, next) = super::parse_feedback_page(&raw, true, &mut may_write).unwrap();
+        assert_eq!(next.as_deref(), Some("next"));
+        assert_eq!(threads.len(), 2, "one thread is open, one review asks for something");
+        assert_eq!(threads[0].place, "b.rs:4");
+        let authors: Vec<_> = threads[0].comments.iter().map(|said| said.author).collect();
+        assert_eq!(authors, [Writer, Other, Other, Bot, Me, Other]);
+        assert_eq!((threads[1].place.as_str(), threads[1].comments[0].author), ("", Writer));
+        let (again, _) = super::parse_feedback_page(&raw, false, &mut may_write).unwrap();
+        assert_eq!(again.len(), 1, "the next page does not repeat the reviews");
+        assert_eq!(asked, ["ann", "reader", "ann", "reader"], "strangers are not looked up");
     }
 
     #[test]
@@ -3025,66 +2901,6 @@ mod tests {
         .unwrap();
         assert_eq!(file.path, "src/lib.rs");
         assert_eq!(file.change_type, "MODIFIED");
-    }
-
-    #[test]
-    fn dependabot_html_becomes_markdown() {
-        let raw = "Updates `cn` from 0.3.3 to 0.5.2\n\
-<details>\n<summary>Release notes</summary>\n\
-<p><em>Sourced from <a href=\"https://github.com/shadcn-ui/cn/releases\">cn's releases</a>.</em></p>\n\
-<blockquote>\n<h2>cn@0.5.2</h2>\n<h3>Patch Changes</h3>\n<ul>\n<li>\n\
-<p><a href=\"https://redirect.github.com/shadcn-ui/cn/pull/162\">#162</a> \
-<a href=\"https://github.com/shadcn-ui/cn/commit/b8c5a1b\"><code>b8c5a1b</code></a> Thanks!</p>\n\
-</li>\n</ul>\n</blockquote>\n</details>\n<br />\n\
-<img alt=\"Image\" src=\"https://example.com/shot.png\" />";
-        let md = markdown_body(raw);
-        assert!(!md.contains('<'), "no raw HTML remains:\n{md}");
-        assert!(
-            md.contains("**Release notes**"),
-            "summary becomes bold: {md}"
-        );
-        assert!(md.contains("## cn@0.5.2"), "h2 becomes a heading: {md}");
-        assert!(md.contains("### Patch Changes"), "h3: {md}");
-        assert!(
-            md.contains("[cn's releases](https://github.com/shadcn-ui/cn/releases)"),
-            "link: {md}"
-        );
-        assert!(
-            md.contains("[#162](https://redirect.github.com/shadcn-ui/cn/pull/162)"),
-            "pr link: {md}"
-        );
-        assert!(
-            md.contains("[`b8c5a1b`](https://github.com/shadcn-ui/cn/commit/b8c5a1b)"),
-            "commit link keeps inline code: {md}"
-        );
-        assert!(md.contains("- "), "list item: {md}");
-        assert!(
-            md.contains("![Image](https://example.com/shot.png)"),
-            "img: {md}"
-        );
-        assert!(!md.contains("\n\n\n"), "blank runs collapse: {md}");
-    }
-
-    #[test]
-    fn html_normalization_preserves_markdown_code_and_indentation() {
-        let raw = "<details><summary>Example</summary></details>\n\n    indented code\n\n```rust\nfn f<T>() {\n    println!(\"&lt;T&gt;\");\n}\n```\n\nInline `Vec<T>` and Vec<T>.";
-        let result = markdown_body(raw);
-        assert!(result.contains("    indented code"), "{result}");
-        assert!(
-            result.contains("```rust\nfn f<T>() {\n    println!(\"&lt;T&gt;\");\n}\n```"),
-            "{result}"
-        );
-        assert!(result.contains("Inline `Vec<T>` and Vec<T>."), "{result}");
-        assert!(result.contains("**Example**"), "{result}");
-    }
-
-    #[test]
-    fn plain_markdown_and_prose_angles_pass_through() {
-        let plain = "Fix the bug.\n\n- step one\n- step two";
-        assert_eq!(markdown_body(plain), plain);
-        // A `<` that does not open a tag is prose, not markup.
-        let prose = "assert!(a < b && c > d)";
-        assert_eq!(markdown_body(prose), prose);
     }
 
     #[test]

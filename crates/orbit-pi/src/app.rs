@@ -84,7 +84,7 @@ use crate::workflow::WorkflowMode;
 use crate::workspace_mark::{self, WorkspaceMark};
 use crate::workspace_picker::{WorkspaceEntry, WorkspacePicker};
 
-const SIDEBAR_DEFAULT_W: f32 = 300.;
+const SIDEBAR_DEFAULT_W: f32 = 284.;
 // Keep the wordmark (now with its own lead past the traffic lights), the window
 // buttons and the titlebar controls clear at minimum width: 80 clearance + 12
 // lead + 60 wordmark + 8 gap + 106 controls + 6 edge pad = 272.
@@ -97,6 +97,9 @@ const PANE_MAX_RESERVE: f32 = 480.;
 /// Drag marker for the sidebar resize handle (gpui typed drag state).
 struct SidebarResize;
 
+/// Drag marker for the session-details dock's resize handle.
+struct SessionDetailsResize;
+
 /// An invisible drag ghost — resizing leaves no floating preview.
 struct DragGhost;
 
@@ -105,7 +108,8 @@ impl Render for DragGhost {
         div()
     }
 }
-const CONTENT_MAX_W: f32 = 960.;
+/// Widest the composer's `/` and `@` list gets.
+const AUTOCOMPLETE_MAX_W: f32 = 960.;
 
 /// Rows shown in the `/`-command and `@`-file autocomplete menu.
 const AUTOCOMPLETE_LIMIT: usize = 8;
@@ -169,6 +173,9 @@ const ABORT_RETRY_GRACE: Duration = Duration::from_millis(1500);
 /// — or the bootstrap budget runs out for an account with no providers.
 const QUOTA_ENTRY_BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(3);
 const QUOTA_ENTRY_BOOTSTRAP_POLLS: u8 = 10;
+/// How long the first poll waits for pi to name the session it stands on. The
+/// review log reads all entries then, and that read serves the poll as well.
+const QUOTA_ENTRY_NAME_WAIT: Duration = Duration::from_secs(15);
 
 /// Rows in the composer's "+" add menu (icon, label key, trailing hint).
 const ADD_MENU_ITEMS: [(&str, &str, &str); 5] = [
@@ -211,14 +218,11 @@ struct ParkedSession {
     /// The session's Computer dock state (steps, last action, auto-open).
     #[cfg(target_os = "macos")]
     computer_dock: crate::computer_dock::ComputerDock,
-    accounts: crate::provider_accounts::AccountSelection,
     transcript: Transcript,
     busy: bool,
     execution: SessionExecution,
     interaction: ParkedInteraction,
     retry_detail: Option<RetryDetail>,
-    added: u64,
-    removed: u64,
     /// MCP config fingerprint this parked process was spawned with. A stale
     /// process is dropped when the session is next opened, so it reloads the
     /// current servers instead of running the old ones.
@@ -235,6 +239,12 @@ struct ParkedSession {
     /// already delivered. Drain keeps it current while parked.
     queue: PendingQueue,
     queue_images: QueueImageGuard,
+    /// A command the user ran, still running or waiting for the settle.
+    shell: shell_run::ShellState,
+    /// See [`OrbitApp::tree_moves`]; the process is not asked again.
+    tree_moves: bool,
+    /// The messages and commands its process has yet to answer.
+    review_sync: review_comments_ui::ReviewSync,
     /// When this session was last parked; drives idle TTL reaping.
     parked_at: Instant,
 }
@@ -274,8 +284,11 @@ pub(crate) struct QueuedMessage {
 /// cannot be lossless until pi drains the queue after accepting image sends.
 #[derive(Default)]
 struct QueueImageGuard {
-    in_flight: HashSet<String>,
+    /// Sends pi has not answered, with the base64 bytes of their images.
+    in_flight: HashMap<String, usize>,
     may_have_images: bool,
+    /// The same for messages pi queued and has not delivered.
+    waiting: Vec<usize>,
 }
 
 impl QueueImageGuard {
@@ -283,10 +296,34 @@ impl QueueImageGuard {
         self.may_have_images || !self.in_flight.is_empty()
     }
 
+    /// Image bytes that will join the history once pi delivers them.
+    fn queued_bytes(&self) -> usize {
+        self.in_flight.values().chain(&self.waiting).sum()
+    }
+
+    fn release(&mut self) {
+        self.may_have_images = false;
+        self.waiting.clear();
+    }
+
     fn observe(&mut self, event: &Event) {
         match event {
-            Event::Response { id, success, .. } if self.in_flight.remove(id) => {
-                self.may_have_images |= *success;
+            Event::Response { id, success, .. } if self.in_flight.contains_key(id) => {
+                let bytes = self.in_flight.remove(id).unwrap_or_default();
+                if *success {
+                    self.may_have_images = true;
+                    self.waiting.push(bytes);
+                }
+            }
+            // A delivered message is in the transcript now, which counts it.
+            // pi may have resized the images, so an unknown size takes the
+            // oldest one.
+            Event::MessageStart { value } => {
+                let bytes = delivered_image_bytes(value);
+                if bytes > 0 && !self.waiting.is_empty() {
+                    let at = self.waiting.iter().position(|&size| size == bytes);
+                    self.waiting.remove(at.unwrap_or(0));
+                }
             }
             // Earlier empty snapshots (and even settle) may cross a newer
             // submit. They retire acknowledged images, never in-flight IDs.
@@ -295,13 +332,30 @@ impl QueueImageGuard {
                     .iter()
                     .all(|lane| value[*lane].as_array().is_some_and(Vec::is_empty)) =>
             {
-                self.may_have_images = false;
+                self.release();
             }
-            Event::AgentSettled { .. } => self.may_have_images = false,
+            Event::AgentSettled { .. } => self.release(),
             Event::ProcessExited => *self = Self::default(),
             _ => {}
         }
     }
+}
+
+/// The base64 bytes of the images in a user message pi reports.
+fn delivered_image_bytes(value: &Value) -> usize {
+    let message = value.get("message").unwrap_or(value);
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return 0;
+    }
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        .filter_map(|block| block.get("data")?.as_str())
+        .map(str::len)
+        .sum()
 }
 
 /// The queued message currently open in the queue bar's inline editor, with
@@ -602,6 +656,8 @@ pub struct OrbitApp {
     /// land while the window is frontmost. Rendered bottom-right over every
     /// surface (see [`toast_ui`]).
     toasts: toast::Toasts,
+    /// The open chat's status as last told to a screen reader.
+    status_voice: session_status::StatusVoice,
     /// Text of the last optimistic follow-up. Cleared once pi confirms it in
     /// `queue_update`; restored to the composer if the command fails.
     pending_follow_up: Option<String>,
@@ -633,6 +689,8 @@ pub struct OrbitApp {
     git_activity: crate::git_activity::Activity,
     /// The GitHub-check switch and what the user has seen, per repository.
     git_activity_store: crate::git_activity::Store,
+    /// Auto-fix for pull requests (`auto_fix_ui`).
+    auto_fix: auto_fix_ui::AutoFix,
     /// When the last GitHub check started; `None` before the first.
     github_checked_at: Option<Instant>,
     /// Whether a GitHub check is running (one at a time).
@@ -661,12 +719,13 @@ pub struct OrbitApp {
     sidebar_branches_for: Vec<PathBuf>,
     /// Generation of the newest sidebar branch scan; a late result is dropped.
     sidebar_branches_fetch: u64,
-    /// Real line counts from edit/write tool calls this session.
-    added: u64,
-    removed: u64,
     focus: FocusHandle,
     /// Catalog of models reported by `get_available_models`.
     available_models: Vec<ModelEntry>,
+    /// Known request-body caps from the same catalog, keyed provider → model.
+    request_caps: HashMap<(String, String), usize>,
+    /// The session already told that its images outgrow the provider's cap.
+    oversize_warned: Option<Option<PathBuf>>,
     /// Thinking levels reported by `get_available_thinking_levels`.
     available_thinking_levels: Vec<String>,
     /// The open picker popup (model or thinking dropdown), if any. The
@@ -695,11 +754,15 @@ pub struct OrbitApp {
     approval: Option<ApprovalRequest>,
     /// Highlighted button in the approval bar (arrow keys + hover move it).
     approval_highlight: usize,
+    /// How far the open question is scrolled, when it is longer than its place.
+    approval_scroll: gpui::ScrollHandle,
     /// Focus handle that carries the `Approval` key context while the bar is
     /// open (focus moves here so ↑/↓/Enter/Escape hit it).
     approval_focus: FocusHandle,
     /// Focus the approval bar on the next paint (`tick` has no window).
     approval_focus_pending: bool,
+    /// The bar went away by itself; hand its focus back on the next paint.
+    approval_focus_return: bool,
     /// Whatever held focus when the approval bar took it.
     approval_return_focus: ReturnFocus,
     /// The id of the running `ask_user_question` tool call, if any. Set on
@@ -785,6 +848,8 @@ pub struct OrbitApp {
     settings_select: Option<SettingsSelect>,
     /// Filter text for the open settings dropdown.
     settings_filter: Entity<ComposerInput>,
+    /// Holds the keyboard while a dropdown too short to need a filter is open.
+    settings_select_focus: FocusHandle,
     wallpaper_preset_focus: FocusHandle,
     /// Keyboard cursor in the open settings dropdown: an original option
     /// index. Filtering resets it to the first visible option; `<Enter>`
@@ -1160,6 +1225,19 @@ pub struct OrbitApp {
     /// Transcript passages quoted into the composer, oldest first; each leads
     /// the prompt as a `>` block with its optional comment (issue #187).
     annotations: Vec<annotations::Annotation>,
+    /// Review comments and replies waiting to go out, oldest first; they lead
+    /// the prompt, ahead of the quotes.
+    review_drafts: Vec<review_comments_ui::ReviewDraft>,
+    review_drafts_scroll: ScrollHandle,
+    /// The open session's comment threads, read from its entries.
+    review_log: crate::review_comments::log::ReviewLog,
+    /// The [`ReviewLog::revision`] the Review pane and the transcript have.
+    ///
+    /// [`ReviewLog::revision`]: crate::review_comments::log::ReviewLog::revision
+    review_shown: u64,
+    /// Where each thread is, for the transcript's links to it.
+    review_places: crate::transcript_view::ReviewPlaces,
+    review_sync: review_comments_ui::ReviewSync,
     /// Unsent composer drafts, keyed by session file. Saved when a session is
     /// parked, restored when it is re-opened — switching sessions never
     /// carries one task's half-written prompt into another.
@@ -1236,6 +1314,12 @@ pub struct OrbitApp {
     /// and may flip what the app-level chrome shows (a live send control, the
     /// attachment tray, the follow-up chips).
     _input_sub: Subscription,
+    /// Settings → Shortcuts: search by command name.
+    shortcut_filter: Entity<ComposerInput>,
+    _shortcut_filter_sub: Subscription,
+    /// Settings → Shortcuts: the key being recorded and what it runs into.
+    shortcut_editor: shortcuts_ui::ShortcutEditor,
+    _shortcut_record_sub: Subscription,
     /// Keeps the `→` completion interceptor alive (see `CompletionIntent`).
     _autocomplete_right_sub: Subscription,
     /// The composer facts that chrome was last built from. An edit that leaves
@@ -1268,6 +1352,18 @@ pub struct OrbitApp {
     refreshing: bool,
     /// Whether the session-details panel is open in the right dock.
     session_details_open: bool,
+    /// The width the reader dragged session details to, if they have.
+    session_details_w: Option<Pixels>,
+    /// The widest the window lets it be this frame.
+    session_details_ceiling: Pixels,
+    /// The instruction files pi reads here, for session details.
+    details_instructions: session_env_ui::DetailsInstructions,
+    /// A background pull request read put off until the throttle allows it.
+    details_pull_timer: Option<gpui::Task<()>>,
+    /// The pull request whose menu is open in session details.
+    details_pull_menu: Option<u64>,
+    /// Session details lists every MCP server instead of the first few.
+    details_all_servers: bool,
     /// Whether the Subagents dock is open in the right dock. App-wide, like
     /// the other docks; its entries ride on the session's transcript, so the
     /// dock shows only while the current session has one.
@@ -1290,6 +1386,9 @@ pub struct OrbitApp {
     /// The full-control badge window, app-wide (`computer_badge_ui.rs`).
     #[cfg(target_os = "macos")]
     computer_badge: computer_badge_ui::BadgeSlot,
+    /// The agent's pointer over the real window (`computer_pointer_ui.rs`).
+    #[cfg(target_os = "macos")]
+    computer_pointer: computer_pointer_ui::PointerSlot,
     /// Every chat's grants as Settings → Permissions → Active grants last
     /// painted them (`computer_grants_ui.rs`): refreshed on the heartbeat
     /// while that page shows, so a paint never reads a host.
@@ -1309,6 +1408,18 @@ pub struct OrbitApp {
     /// The command that brings back messages a session's branch left out,
     /// once sent to this process (see `recover_latest_branch`).
     branch_recovery: Option<String>,
+    /// The bundled extension can move this session between branches.
+    tree_moves: bool,
+    /// The `get_entries` request filling the open session tree.
+    tree_fetch_id: Option<String>,
+    /// The rows that tree shows.
+    tree_turns: Vec<crate::session_tree::TreeTurn>,
+    tree_move: Option<session_tree_ui::TreeMove>,
+    /// The session the next new task continues from.
+    new_task_parent: Option<PathBuf>,
+    /// The command the user typed with `!`, while pi runs it.
+    shell: shell_run::ShellState,
+    html_exports: Vec<html_export::HtmlExport>,
     /// The title command in flight, with the draft it may update.
     title_generation: Option<TitleGeneration>,
     /// When the last session rename committed, for the brief check beside the
@@ -1346,10 +1457,15 @@ pub struct OrbitApp {
     /// layout (sidebar, main column, terminal) must follow immediately.
     _sidepane_sub: Subscription,
     _remote_review_sub: Subscription,
+    /// What the Review pane asks for on its comments, and the push that keeps
+    /// its threads and drafts current.
+    _review_comment_subs: [Subscription; 2],
     /// Keeps the terminal shell's layout observer alive: the panel can leave the
     /// chat column from its own header chip, and the *app* is what mounts it
     /// outside the column, so that change has to repaint the shell.
     _terminal_width_sub: Subscription,
+    /// Repaints session details when its pull request changes.
+    _git_panel_sub: Subscription,
     /// Keeps the file viewer's observer alive: the Explorer marks the active
     /// file from the viewer's selected tab.
     _file_viewer_sub: Subscription,
@@ -1368,6 +1484,14 @@ pub struct OrbitApp {
     /// Whether the Git page replaces the chat area.
     git_open: bool,
     git_sidebar_visible: bool,
+    /// What the window's width allows, as of the last render.
+    window_step: window_fit::Step,
+    /// The sidebar, opened over the conversation in a window too narrow to give
+    /// it a place. Never saved: the reader's own choice is `sidebar_visible`.
+    sidebar_over: bool,
+    /// The draft as it was when a floating dock came to lie over the composer.
+    /// `None` while the composer is in the clear. See `uncover_composer`.
+    covered_draft: Option<String>,
     /// The full-page Git panel (tabs + commit bar).
     git_panel: Entity<GitPanel>,
     /// Whether the Usage page replaces the chat area.
@@ -1421,12 +1545,17 @@ pub struct OrbitApp {
     /// store is shown as unavailable, never as "no accounts".
     account_store_healthy: bool,
     account_clone_pending: bool,
-    /// A profile switch is waiting on the credential-routing gate. No command
-    /// may reach a process spawned for the previous selection meanwhile.
-    account_switching: bool,
     /// The active access mode. Persisted to `~/.orbit-pi/access.json`, which
     /// the guard extension reads fresh on every tool call.
     access_mode: AccessMode,
+    /// Whether the sandbox switch is on (see [`crate::sandbox`]). What a session
+    /// runs under is `session_sandboxed`.
+    sandbox_on: bool,
+    /// The sites and folders sandboxed commands may always reach, read when
+    /// Settings → Permissions opens, each with its Remove button's focus.
+    sandbox_saved: Vec<(crate::sandbox::SavedKind, String, FocusHandle)>,
+    sandbox_saved_damaged: bool,
+    sandbox_clear_focus: FocusHandle,
     /// The per-command / per-agent rules from `~/.orbit-pi/access-rules.json`,
     /// which the guard also reads fresh on every tool call. Settings →
     /// Permissions writes them; the extension is the only enforcer.
@@ -1434,6 +1563,8 @@ pub struct OrbitApp {
     /// Last local computer-use policy read (or the failure, never a guessed default).
     computer_permissions: Option<Result<crate::computer_permissions::ComputerPermissions, String>>,
     computer_permissions_busy: bool,
+    /// A chat's card asked for App control while another change was being written.
+    app_control_wanted: bool,
     computer_grants: permissions_ui::ComputerGrants,
     /// Policy edits Settings asked for, recorded instead of written (tests).
     #[cfg(test)]
@@ -1461,6 +1592,23 @@ pub struct OrbitApp {
     /// A mode chosen on the New Task page, before a session id exists to key
     /// it to.
     workflow_pending: Option<WorkflowMode>,
+    /// Whether the active session asks OpenAI for its Fast tier, kept in
+    /// `~/.orbit-pi/fast-mode.json`. Read through [`Self::fast_rate`]: it stays
+    /// set while the session is on a model that has no such tier.
+    fast_mode: bool,
+    /// Turned on on the New Task page, before a session id exists to key it to.
+    fast_pending: bool,
+    /// Whether the file has been read for the session: the first answer is where
+    /// it stands, a later one a change to report.
+    fast_known: bool,
+    /// The last look at that file. Dropping it calls off an answer that a press
+    /// or another session has overtaken.
+    fast_sync: Option<composer_ops::FastRead>,
+    /// Changes to that file still being written.
+    fast_saves: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// The model switch in flight. Until it settles, the level on screen is the
+    /// previous model's.
+    model_switch: Option<ModelSwitch>,
     /// The model new sessions start on, from
     /// `~/.orbit-pi/session-defaults.json`, loaded at launch.
     session_default: crate::session_defaults::SessionDefault,
@@ -1485,6 +1633,9 @@ pub struct OrbitApp {
     quota_entries_cursor: Option<String>,
     /// One bridge poll in flight at a time.
     quota_entries_inflight: bool,
+    /// The review log (`ReviewLog::session`) this poll last shared a read with.
+    /// While it is the open one, the cursor is of the open session.
+    quota_entries_log: Option<u64>,
     /// Remaining fast (bootstrap) polls for a fresh session; 0 = steady state.
     quota_entries_bootstrap: u8,
     /// When the next bridge poll is due; throttles the 90 ms heartbeat.
@@ -1567,6 +1718,9 @@ pub struct OrbitApp {
     skills_filter: Entity<ComposerInput>,
     /// The skill selected in the master-detail page (its `SKILL.md` path).
     selected_skill: Option<PathBuf>,
+    /// In a window too narrow for a Settings page's list and detail side by
+    /// side, whether the detail is the one on screen.
+    settings_detail_open: bool,
     /// Cached `SKILL.md` body for the selected skill.
     skill_content: Option<String>,
     /// A destructive action waiting on the confirm prompt. One at a time:
@@ -1900,6 +2054,7 @@ struct ComposerDraft {
     files: Vec<AttachedFile>,
     pasted_texts: Vec<PastedText>,
     annotations: Vec<annotations::Annotation>,
+    review_drafts: Vec<review_comments_ui::ReviewDraft>,
 }
 
 impl ComposerDraft {
@@ -1909,6 +2064,7 @@ impl ComposerDraft {
             && self.files.is_empty()
             && self.pasted_texts.is_empty()
             && self.annotations.is_empty()
+            && self.review_drafts.is_empty()
     }
 }
 
@@ -2104,7 +2260,20 @@ pub(crate) struct ModelEntry {
 }
 
 /// pi's thinking-level ladder, in the order pi itself uses.
-const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A model switch pi has not settled yet: it answers `set_model`, then reports
+/// the new model and its level in a `get_state`.
+struct ModelSwitch {
+    /// pi's id for the request whose answer comes next.
+    awaiting: String,
+    /// The provider and id of the model it is to. The app's own still name the
+    /// one it is leaving.
+    to: (String, String),
+    /// The level to put back once pi has made the switch (see
+    /// [`crate::last_thinking`]).
+    level: Option<String>,
+}
 
 /// The thinking levels a `get_available_models` entry supports — the
 /// client-side mirror of pi-ai's `getSupportedThinkingLevels`. `xhigh` and
@@ -2135,6 +2304,8 @@ pub(crate) fn catalog_thinking_levels(model: &Value) -> Vec<String> {
 
 impl OrbitApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // A shortcut can switch models before a picker has read the levels.
+        crate::last_thinking::refresh();
         let autocomplete: SharedAutocomplete = Rc::new(std::cell::RefCell::new(
             mentions::AutocompleteState::default(),
         ));
@@ -2306,6 +2477,20 @@ impl OrbitApp {
                 .with_wrap(false)
         });
         let plugins_filter_sub = cx.observe(&plugins_filter, |_, _, cx| cx.notify());
+        let shortcut_filter = cx.new(|cx| {
+            ComposerInput::new(cx)
+                .with_element_id("shortcut-filter")
+                .with_placeholder_key("shortcut.search")
+                .with_key_context("Composer Picker")
+                .with_max_lines(1)
+                .with_wrap(false)
+        });
+        let shortcut_filter_sub = cx.observe(&shortcut_filter, |app: &mut Self, filter, cx| {
+            if !filter.read(cx).text().is_empty() {
+                app.shortcut_editor.key_filter = None;
+            }
+            cx.notify();
+        });
 
         // Settings → Skills: the list filter. `Composer Picker` keeps editing
         // keys live so typing filters the master list.
@@ -2406,15 +2591,22 @@ impl OrbitApp {
         let computer_socket = computer.as_ref().map(|host| host.socket_path());
         #[cfg(not(target_os = "macos"))]
         let computer_socket: Option<&Path> = None;
-        let (client, connect_error) = match extensions.spawn(
-            &workspace,
-            true,
-            &initial_mcp_env,
-            initial_trusted,
-            computer_socket,
-        ) {
-            Ok(client) => (Some(client), String::new()),
-            Err(err) => (None, tr!("runtime.pi_spawn_failed", error = err)),
+        // A test's app starts without a pi: one that needs an agent brings a
+        // scripted one. Launching the machine's real pi in every test left a
+        // hundred node processes running side by side.
+        let (client, connect_error) = if cfg!(test) {
+            (None, String::new())
+        } else {
+            match extensions.spawn(
+                &workspace,
+                true,
+                &initial_mcp_env,
+                initial_trusted,
+                computer_socket,
+            ) {
+                Ok(client) => (Some(client), String::new()),
+                Err(err) => (None, tr!("runtime.pi_spawn_failed", error = err)),
+            }
         };
         // The host only ever serves the pi it was made for.
         #[cfg(target_os = "macos")]
@@ -2471,12 +2663,22 @@ impl OrbitApp {
         // one extra repaint on the next edit and nothing else.
         let input_sub = cx.observe(&input, |this, _, cx| {
             this.sync_autocomplete(cx);
+            this.uncover_composer(cx);
             let chrome = this.composer_chrome(cx);
             if chrome != this.composer_chrome {
                 this.composer_chrome = chrome;
                 cx.notify();
             }
         });
+
+        // Settings → Shortcuts records a key before it is anything else, so it
+        // comes ahead of the two interceptors below.
+        let shortcut_record_sub = {
+            let app = cx.entity().downgrade();
+            cx.intercept_keystrokes(move |event, _window, cx| {
+                let _ = app.update(cx, |app, cx| app.intercept_recorded_key(event, cx));
+            })
+        };
 
         // Ctrl+C / Cmd+C with a live transcript selection copies that
         // selection even while the composer holds focus. An interceptor is
@@ -2506,6 +2708,9 @@ impl OrbitApp {
                     return;
                 }
                 let _ = app.update(cx, |app, cx| {
+                    if app.shortcut_editor.takes(&event.keystroke) {
+                        return;
+                    }
                     let Some(text) = app.transcript.selected_text() else {
                         return;
                     };
@@ -2538,6 +2743,9 @@ impl OrbitApp {
                     return;
                 }
                 let _ = app.update(cx, |app, cx| {
+                    if app.shortcut_editor.takes(&event.keystroke) {
+                        return;
+                    }
                     let menu_open = app.autocomplete.borrow().open;
                     if !menu_open && app.input.read(cx).visible_suggestion().is_none() {
                         return;
@@ -2578,6 +2786,8 @@ impl OrbitApp {
         // Right side pane: Review (git diff).
         let sidepane = cx.new(SidePane::new);
         let remote_review_sub = cx.subscribe(&sidepane, Self::load_remote_review);
+        let review_comment_sub = cx.subscribe(&sidepane, Self::on_review_comment);
+        let review_threads_sub = cx.observe_self(Self::push_review_threads);
         let sidepane_sub = cx.observe(&sidepane, |this, pane, cx| {
             // Review, the Explorer and the Subagents dock are mutually
             // exclusive right docks. Catch every path that opens Review, not
@@ -2607,6 +2817,13 @@ impl OrbitApp {
         });
         // Full-page Git panel (Changes / History / Graph).
         let git_panel = cx.new(GitPanel::new);
+        // Session details shows the Git page's pull request, so an answer that
+        // lands while the page is closed has to reach the shell's render.
+        let git_panel_sub = cx.observe(&git_panel, |app: &mut Self, _, cx| {
+            if app.session_details_open {
+                cx.notify();
+            }
+        });
         // Usage analytics over pi's own session store. It is deliberately not
         // warmed here: on a large store the scan walks every session file and
         // keeps a parsed copy of each, growing the process while the user sits
@@ -2917,6 +3134,7 @@ impl OrbitApp {
             abort_sent_at: None,
             prompt_in_flight: None,
             toasts: toast::Toasts::new(),
+            status_voice: Default::default(),
             pending_follow_up: None,
             pending_agent_error: None,
             session_name_input,
@@ -2935,6 +3153,7 @@ impl OrbitApp {
             branch_fetch: 0,
             git_activity: crate::git_activity::Activity::default(),
             git_activity_store: crate::git_activity::Store::load(),
+            auto_fix: auto_fix_ui::AutoFix::load(),
             github_checked_at: None,
             github_checking: false,
             github_checked_for: None,
@@ -2945,10 +3164,10 @@ impl OrbitApp {
             sidebar_logos: HashMap::new(),
             sidebar_branches_for: Vec::new(),
             sidebar_branches_fetch: 0,
-            added: 0,
-            removed: 0,
             focus: cx.focus_handle(),
             available_models: Vec::new(),
+            request_caps: HashMap::new(),
+            oversize_warned: None,
             available_thinking_levels: Vec::new(),
             model_selector: None,
             chip_top: Default::default(),
@@ -2960,8 +3179,10 @@ impl OrbitApp {
             dialog_focus_pending: false,
             approval: None,
             approval_highlight: 0,
+            approval_scroll: gpui::ScrollHandle::new(),
             approval_focus: cx.focus_handle(),
             approval_focus_pending: false,
+            approval_focus_return: false,
             ask_tool_id: None,
             ask_questions: Vec::new(),
             ask: None,
@@ -2995,6 +3216,7 @@ impl OrbitApp {
             git_identity_busy: false,
             git_identity_error: None,
             settings_select: None,
+            settings_select_focus: cx.focus_handle(),
             settings_filter,
             wallpaper_preset_focus: cx.focus_handle().tab_stop(true),
             settings_search: settings_search.clone(),
@@ -3154,6 +3376,12 @@ impl OrbitApp {
             files: Vec::new(),
             pasted_texts: Vec::new(),
             annotations: Vec::new(),
+            review_drafts: Vec::new(),
+            review_drafts_scroll: ScrollHandle::new(),
+            review_log: Default::default(),
+            review_sync: Default::default(),
+            review_shown: 0,
+            review_places: Default::default(),
             drafts: HashMap::new(),
             new_task_draft: None,
             composer_is_new_task: true,
@@ -3183,6 +3411,10 @@ impl OrbitApp {
             open_in_save_task: None,
             _theme_sub: theme_sub,
             _input_sub: input_sub,
+            shortcut_filter,
+            _shortcut_filter_sub: shortcut_filter_sub,
+            shortcut_editor: shortcuts_ui::ShortcutEditor::new(cx),
+            _shortcut_record_sub: shortcut_record_sub,
             _autocomplete_right_sub: autocomplete_right_sub,
             composer_chrome: composer_ops::ComposerChrome::default(),
             _copy_selection_sub: copy_selection_sub,
@@ -3194,6 +3426,12 @@ impl OrbitApp {
             host,
             refreshing: false,
             session_details_open: false,
+            session_details_w: crate::layout::details_width().map(px),
+            session_details_ceiling: px(f32::MAX),
+            details_instructions: Default::default(),
+            details_pull_timer: None,
+            details_pull_menu: None,
+            details_all_servers: false,
             subagent_dock_open: false,
             computer_enlarged: false,
             #[cfg(target_os = "macos")]
@@ -3205,6 +3443,8 @@ impl OrbitApp {
             #[cfg(target_os = "macos")]
             computer_badge: Default::default(),
             #[cfg(target_os = "macos")]
+            computer_pointer: Default::default(),
+            #[cfg(target_os = "macos")]
             computer_active_grants: Vec::new(),
             session_name_editing: false,
             session_rename_focus: ModalFocus::default(),
@@ -3213,6 +3453,13 @@ impl OrbitApp {
             pending_session_branch: None,
             session_branch_ready: false,
             branch_recovery: None,
+            tree_moves: false,
+            tree_fetch_id: None,
+            tree_turns: Vec::new(),
+            tree_move: None,
+            new_task_parent: None,
+            shell: Default::default(),
+            html_exports: Vec::new(),
             title_generation: None,
             rename_saved_at: None,
             quota_popup_open: false,
@@ -3225,8 +3472,10 @@ impl OrbitApp {
             turns: crate::turn_review::TurnClock::default(),
             sidepane,
             _sidepane_sub: sidepane_sub,
+            _review_comment_subs: [review_comment_sub, review_threads_sub],
             _remote_review_sub: remote_review_sub,
             _terminal_width_sub: terminal_width_sub,
+            _git_panel_sub: git_panel_sub,
             project_panel,
             file_viewer,
             remote_viewer,
@@ -3236,6 +3485,9 @@ impl OrbitApp {
             child_logs: HashMap::new(),
             git_open: false,
             git_sidebar_visible: false,
+            window_step: window_fit::Step::Wide,
+            sidebar_over: false,
+            covered_draft: None,
             git_panel: git_panel.clone(),
             usage_open: false,
             usage: usage.clone(),
@@ -3263,11 +3515,15 @@ impl OrbitApp {
             account_profile_map: std::collections::BTreeMap::new(),
             account_store_healthy: true,
             account_clone_pending: false,
-            account_switching: false,
             access_mode,
+            sandbox_on: crate::sandbox::enabled(),
+            sandbox_saved: Vec::new(),
+            sandbox_saved_damaged: false,
+            sandbox_clear_focus: cx.focus_handle(),
             permission_rules: crate::permissions::Rules::load(),
             computer_permissions: None,
             computer_permissions_busy: false,
+            app_control_wanted: false,
             computer_grants: Default::default(),
             #[cfg(test)]
             computer_changes: Vec::new(),
@@ -3281,6 +3537,12 @@ impl OrbitApp {
             access_menu_focus: cx.focus_handle(),
             workflow_mode: WorkflowMode::default(),
             workflow_pending: None,
+            fast_mode: false,
+            fast_pending: false,
+            fast_known: false,
+            fast_sync: None,
+            fast_saves: Vec::new(),
+            model_switch: None,
             session_default: crate::session_defaults::SessionDefault::load(),
             default_model_armed: false,
             default_model_pushed: DefaultModelPushed::default(),
@@ -3289,6 +3551,7 @@ impl OrbitApp {
             workflow_menu_focus: cx.focus_handle(),
             quota_entries_cursor: None,
             quota_entries_inflight: false,
+            quota_entries_log: None,
             quota_entries_bootstrap: QUOTA_ENTRY_BOOTSTRAP_POLLS,
             quota_entries_next_poll: Instant::now(),
             provider_auth_dirty: false,
@@ -3336,6 +3599,7 @@ impl OrbitApp {
             _plugins_filter_sub: plugins_filter_sub,
             skills_filter: skills_filter.clone(),
             selected_skill: None,
+            settings_detail_open: false,
             skill_content: None,
             pending_confirm: None,
             session_delete_scroll: ScrollHandle::new(),
@@ -3554,8 +3818,22 @@ impl OrbitApp {
         // password waits for its group's refresh button.
         app.restore_remote_sessions(cx);
         app.check_plugin_updates_on_launch(cx);
-        // Route banner clicks back to their session (bundle builds only).
-        notifications::init();
+        // Route banner clicks back to their session.
+        let shell = cx.weak_entity();
+        notifications::init(
+            move |session, cx| {
+                // The window may be closed or hidden in the tray.
+                crate::main_window::reveal(cx);
+                if let Some(path) = session {
+                    shell
+                        .update(cx, |app, cx| {
+                            app.activate_session_from_notification(path, cx)
+                        })
+                        .ok();
+                }
+            },
+            cx,
+        );
         // A first launch with notifications on shows macOS's permission
         // prompt, the way any native app announces them. Unbundled runs
         // no-op here; the settings row reports that state instead.
@@ -3581,6 +3859,10 @@ impl OrbitApp {
             // Live-state loops hold still behind another app (and resume on
             // the repaint below when the window comes back).
             theme::set_window_frontmost(app.window_active);
+            if !app.window_active {
+                app.stop_recording(cx);
+                app.release_recorded_key();
+            }
             app.sidebar_shortcut_hints =
                 app.window_active && sidebar::show_session_shortcuts(window.modifiers());
             cx.notify();
@@ -3686,6 +3968,7 @@ impl OrbitApp {
         });
         let quit = cx.on_app_quit(|app, _| {
             app.flush_window_state();
+            crate::small_store::flush();
             async {}
         });
         self._window_state_watchers = vec![bounds, closed, quit];
@@ -3973,18 +4256,27 @@ impl OrbitApp {
         };
         let row_cwd = cwd.clone();
         cx.spawn(async move |this, cx| {
-            let (branch, changes) = cx
+            let (branch, push, (changes, (additions, deletions))) = cx
                 .background_executor()
                 .spawn(async move {
                     let branch = crate::git::current_branch(&cwd).map(|name| BranchStatus {
                         name,
                         ahead_behind: crate::git::ahead_behind(&cwd),
                     });
+                    let push = branch
+                        .as_ref()
+                        .and_then(|branch| crate::git::last_push(&cwd, &branch.name));
                     // One porcelain line per changed path, staged or not: the
                     // Git button's local-changes count. Not a repository (or
                     // no git) reads as nothing changed.
-                    let changes = crate::git::status_rows(&cwd).map_or(0, |rows| rows.len());
-                    (branch, changes)
+                    let rows = crate::git::status_rows(&cwd).unwrap_or_default();
+                    let lines = rows.iter().fold((0, 0), |(added, removed), row| {
+                        (
+                            added + row.staged_additions + row.unstaged_additions,
+                            removed + row.staged_deletions + row.unstaged_deletions,
+                        )
+                    });
+                    (branch, push, (rows.len(), lines))
                 })
                 .await;
             let line = branch.as_ref().map(|branch| BranchLine {
@@ -3992,6 +4284,9 @@ impl OrbitApp {
                 ahead_behind: branch.ahead_behind,
             });
             let _ = this.update(cx, |app, cx| {
+                if let (Some(line), Some(push)) = (&line, push) {
+                    app.note_push(row_cwd.clone(), line.name.clone(), push);
+                }
                 // The sidebar's metadata line shows the same fact for this
                 // workspace, so one fetch feeds both. It is not gated on the
                 // status bar's generation: a superseded read still told us
@@ -4012,10 +4307,18 @@ impl OrbitApp {
                     app.branch = branch;
                     cx.notify();
                 }
-                if app.git_activity.changes != changes {
-                    app.git_activity.changes = changes;
+                let activity = crate::git_activity::Activity {
+                    changes,
+                    additions,
+                    deletions,
+                    ..app.git_activity
+                };
+                if app.git_activity != activity {
+                    app.git_activity = activity;
                     cx.notify();
                 }
+                app.refresh_details_pull(false, cx);
+                app.refresh_details_instructions(cx);
             });
         })
         .detach();
@@ -5276,6 +5579,7 @@ mod annotations;
 mod attention;
 mod ask;
 mod auth_prompt;
+mod auto_fix_ui;
 mod bug_report_ui;
 mod composer_ops;
 #[cfg(target_os = "macos")]
@@ -5284,6 +5588,8 @@ mod computer_badge_ui;
 mod computer_dock_ui;
 #[cfg(target_os = "macos")]
 mod computer_grants_ui;
+#[cfg(target_os = "macos")]
+mod computer_pointer_ui;
 #[cfg(target_os = "macos")]
 mod computer_use_ui;
 mod confirm_ui;
@@ -5298,6 +5604,7 @@ mod git_activity_ui;
 mod mcp_ui;
 pub(crate) mod menubar_ui;
 mod new_task;
+pub(crate) mod window_fit;
 mod open_in;
 mod permissions_ui;
 mod pi_update_ui;
@@ -5321,12 +5628,18 @@ mod server_clone_ui;
 mod ssh_auth_ui;
 use remote_ui::{remote_unavailable, TaskPlace};
 mod retention_ui;
+pub(crate) mod review_comments_ui;
 mod rewind_ui;
 mod runtime;
 mod search;
 mod session;
+mod session_env_ui;
+mod session_pull_ui;
+#[cfg(test)]
+pub(crate) use session::{SESSION_DETAILS_MAX_W, SESSION_DETAILS_MIN_W};
 mod session_status;
 mod settings;
+mod shortcuts_ui;
 #[cfg(test)]
 mod settings_header_layout_tests;
 mod sidebar;
@@ -5334,12 +5647,17 @@ mod skills_ui;
 mod subagents_ui;
 mod toast_ui;
 mod transcript_export;
+mod html_export;
+mod session_tree_ui;
+mod shell_run;
 mod updater_ui;
 mod view;
 mod worktrees;
 
 #[cfg(test)]
 mod annotation_tests;
+#[cfg(all(test, unix))]
+mod auto_fix_tests;
 #[cfg(test)]
 mod attachment_tray_tests;
 #[cfg(test)]
@@ -5377,13 +5695,21 @@ mod manage_models_tests;
 #[cfg(test)]
 mod mention_index_tests;
 #[cfg(test)]
+mod file_open_tests;
+#[cfg(test)]
+mod mcp_drawer_tests;
+#[cfg(test)]
 mod new_task_layout_tests;
+#[cfg(test)]
+mod window_fit_tests;
 #[cfg(test)]
 mod new_task_panels_tests;
 #[cfg(test)]
 mod new_task_reconnect_tests;
 #[cfg(test)]
 mod perf_sampler_tests;
+#[cfg(debug_assertions)]
+pub(crate) mod perf_script;
 #[cfg(test)]
 mod permissions_ui_tests;
 #[cfg(test)]
@@ -5400,6 +5726,8 @@ mod remote_branch_chip_tests;
 mod remote_sessions_ui_tests;
 #[cfg(test)]
 mod remote_ui_tests;
+#[cfg(test)]
+mod review_comments_tests;
 #[cfg(test)]
 mod rewind_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -5437,6 +5765,8 @@ mod sidebar_review_tests;
 #[cfg(test)]
 mod sidebar_attention_tests;
 #[cfg(test)]
+mod shortcuts_ui_tests;
+#[cfg(test)]
 mod sidebar_search_tests;
 #[cfg(test)]
 mod sidebar_sort_tests;
@@ -5451,6 +5781,8 @@ mod steering_mode_tests;
 #[cfg(test)]
 mod stop_escalation_tests;
 #[cfg(test)]
+mod a11y_tests;
+#[cfg(test)]
 mod switch_tests;
 #[cfg(test)]
 mod terminal_full_width_tests;
@@ -5458,6 +5790,8 @@ mod terminal_full_width_tests;
 mod theme_switch_tests;
 #[cfg(test)]
 mod titlebar_layout_tests;
+#[cfg(test)]
+mod notification_tests;
 #[cfg(test)]
 mod window_watch_tests;
 #[cfg(test)]

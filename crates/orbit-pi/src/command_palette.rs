@@ -36,6 +36,7 @@ use gpui::{
     Styled, Subscription, Window,
 };
 
+use crate::ui::a11y::announcer;
 use crate::motion::{Lift, LiftExt};
 use crate::app::SettingsSection;
 use crate::commands::{self, CommandId, CommandSpec};
@@ -43,16 +44,15 @@ use crate::composer::ComposerInput;
 use crate::platform::shortcuts;
 use crate::sessions::SessionInfo;
 use crate::theme::tokens::{
-    context_menu, list, list_item, picker, BufferLineHeight, DynamicSpacing, TextSize,
+    context_menu, list, list_item, picker, BufferLineHeight, ButtonSize, DynamicSpacing, TextSize,
 };
 use crate::theme::{self, Theme};
 use crate::ui::field::search_field;
-use crate::ui::kbd::chord_keycap;
 use crate::ui::prelude::{icon, menu_header, picker_entry, picker_surface, PressedRamp};
 
 /// The palette's layout metrics, resolved from the theme so the card's
 /// height caps and the keyboard reveal math measure exactly what renders.
-/// The card itself is Zed's picker width (`picker::default_width`).
+/// The card's own width is [`CARD_W`].
 #[derive(Debug, Clone, Copy)]
 struct PaletteMetrics {
     /// Search field row (Zed's picker head).
@@ -67,23 +67,23 @@ struct PaletteMetrics {
     list_pad_y: f32,
     /// Largest results height before the list scrolls (≈ 9 rows + headers).
     list_max_h: f32,
-    /// Footer hint bar: one line of Small text, Base06 above and below.
+    /// Footer hint bar: one line of Small text, Base08 above and below.
     footer_h: f32,
 }
 
 impl PaletteMetrics {
     fn new(theme: &Theme) -> Self {
         Self {
-            search_h: picker::search_height(theme).into(),
-            row_h: picker::entry_height(theme).into(),
+            search_h: search_height(theme).into(),
+            row_h: row_height(theme).into(),
             header_h: (DynamicSpacing::Base12.px(theme)
                 + list::sub_header_height(theme)
                 + list::sub_header_padding_bottom(theme))
             .into(),
             list_pad_y: picker::list_padding_y(theme).into(),
-            list_max_h: picker::default_max_height(theme).into(),
+            list_max_h: theme.ui_px(LIST_MAX_H).into(),
             footer_h: (BufferLineHeight::Comfortable.resolve(TextSize::Small.px(theme))
-                + DynamicSpacing::Base06.px(theme) * 2.)
+                + DynamicSpacing::Base08.px(theme) * 2.)
                 .into(),
         }
     }
@@ -92,6 +92,27 @@ impl PaletteMetrics {
     fn card_max_h(&self) -> f32 {
         self.search_h + self.list_max_h + self.footer_h
     }
+}
+
+/// Widest the card gets.
+const CARD_W: f32 = 640.;
+/// Tallest the results get before they scroll: about twelve rows and headers.
+const LIST_MAX_H: f32 = 480.;
+
+/// The search row: a window-level field, so it stands taller than a picker's.
+fn search_height(theme: &Theme) -> gpui::Pixels {
+    ButtonSize::Large.height(theme) + DynamicSpacing::Base20.px(theme)
+}
+
+/// One result, a step taller than a menu row: this list is read, not aimed at
+/// from a button beside it.
+fn row_height(theme: &Theme) -> gpui::Pixels {
+    ButtonSize::Large.height(theme) + DynamicSpacing::Base04.px(theme)
+}
+
+/// How far the card hangs from the window's top edge.
+fn card_top(viewport_h: f32) -> f32 {
+    (viewport_h * 0.12).clamp(48., 112.)
 }
 
 /// Sessions listed when the query is empty (recent activity, newest first).
@@ -154,6 +175,12 @@ pub struct PaletteSnapshot {
     pub project_panel_visible: bool,
     pub can_choose_model: bool,
     pub can_choose_thinking: bool,
+    /// Fast mode as it stands, or `None` where the switch does not show.
+    pub fast_mode: Option<bool>,
+    /// The bundled extension can move between branches, and none is running.
+    pub can_open_tree: bool,
+    /// The open session is a file on this machine.
+    pub has_local_session: bool,
     /// Configured MCP servers, for the per-server rows.
     pub mcp_servers: Vec<PaletteMcpServer>,
 }
@@ -195,7 +222,8 @@ struct PaletteItem {
     icon: &'static str,
     label: String,
     detail: Option<String>,
-    /// A display chip derived from the command's advertised chord.
+    /// Muted text at the row's end: a command's advertised chord, a session's
+    /// age.
     shortcut: Option<String>,
     action: PaletteAction,
     /// Lowercased text the query is matched against first: the row's label,
@@ -252,7 +280,9 @@ impl PaletteItem {
             label,
             detail: Some(tr!("command_palette.settings")),
             shortcut: (section == SettingsSection::General)
-                .then(|| shortcuts::label(crate::platform::shortcuts::SETTINGS)),
+                .then(|| commands::primary_chord(CommandId::OpenSettings))
+                .flatten()
+                .map(|chord| shortcuts::label(&chord)),
             action: PaletteAction::Run(PaletteCommand::OpenSettings(section)),
             order,
             recency: 0,
@@ -269,16 +299,22 @@ fn command_title(spec: &CommandSpec, snapshot: &PaletteSnapshot) -> String {
         CommandId::ToggleTerminal => snapshot.terminal_visible,
         CommandId::ToggleProjectPanel => snapshot.project_panel_visible,
         CommandId::PinSession => snapshot.active_pinned,
+        CommandId::ToggleFastMode => snapshot.fast_mode == Some(true),
         _ => false,
     };
     commands::title(spec.id, alternate)
 }
 
 /// Whether the snapshot gives a command enough state to be worth listing.
-fn command_enabled(id: CommandId, snapshot: &PaletteSnapshot) -> bool {
+pub(crate) fn command_enabled(id: CommandId, snapshot: &PaletteSnapshot) -> bool {
     match id {
-        CommandId::ChooseModel => snapshot.can_choose_model,
-        CommandId::ChooseThinking => snapshot.can_choose_thinking,
+        CommandId::ChooseModel | CommandId::CycleModel => snapshot.can_choose_model,
+        CommandId::ChooseThinking | CommandId::CycleThinking => snapshot.can_choose_thinking,
+        CommandId::ToggleFastMode => snapshot.fast_mode.is_some(),
+        CommandId::OpenSessionTree => snapshot.can_open_tree,
+        CommandId::ExportSessionHtml
+        | CommandId::OpenParentSession
+        | CommandId::NewLinkedTask => snapshot.has_local_session,
         CommandId::AbortRun => snapshot.busy,
         CommandId::RenameSession
         | CommandId::PinSession
@@ -386,6 +422,12 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
+    /// What is typed in the filter, for the scripted performance run.
+    #[cfg(debug_assertions)]
+    pub(crate) fn query(&self, cx: &gpui::App) -> String {
+        self.filter.read(cx).text()
+    }
+
     pub fn new(
         snapshot: PaletteSnapshot,
         on_open: OpenSession,
@@ -490,10 +532,7 @@ impl CommandPalette {
             .map(|(order, session)| {
                 let workspace = crate::sessions::workspace_label(&session.cwd);
                 let active = snapshot.active_path.as_ref() == Some(&session.path);
-                let mut detail = format!(
-                    "{workspace} · {}",
-                    crate::sessions::relative_time(session.modified)
-                );
+                let mut detail = workspace.clone();
                 if active {
                     detail.push_str(&tr!("command_palette.current"));
                 }
@@ -502,7 +541,7 @@ impl CommandPalette {
                     icon: "icons/chat.svg",
                     label: session.title.clone(),
                     detail: Some(detail),
-                    shortcut: None,
+                    shortcut: Some(crate::sessions::relative_time(session.modified)),
                     action: PaletteAction::OpenSession(session.clone()),
                     haystack: format!(
                         "{} {} {}",
@@ -756,7 +795,7 @@ impl CommandPalette {
         theme: &Theme,
         viewport_h: f32,
     ) -> f32 {
-        let top = (viewport_h * 0.09).clamp(48., 72.);
+        let top = card_top(viewport_h);
         let card_cap =
             (viewport_h - top - 36.).max(metrics.search_h + metrics.row_h + metrics.footer_h);
         let content_h = if rows.is_empty() {
@@ -840,7 +879,7 @@ impl Render for CommandPalette {
 
         // Hug the content, capped so the card never owns the window.
         let viewport_h = f32::from(window.viewport_size().height);
-        let top = (viewport_h * 0.09).clamp(48., 72.);
+        let top = card_top(viewport_h);
         let list_h = self.list_height(&rows, &metrics, &theme, viewport_h);
 
         // ── results list ──
@@ -925,10 +964,16 @@ impl Render for CommandPalette {
             }
         }
 
+        let highlight = rows
+            .get(self.highlighted)
+            .map(|&row| self.items[row].label.clone())
+            .unwrap_or_else(|| tr!("command_palette.no_results"));
+
         // ── card ──
         let card = picker_surface(div(), &theme)
+            .child(announcer("palette-highlight", highlight))
             .w_full()
-            .max_w(picker::default_width(&theme))
+            .max_w(theme.ui_px(CARD_W))
             .flex_none()
             .flex()
             .flex_col()
@@ -941,13 +986,20 @@ impl Render for CommandPalette {
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_prev))
             // search row
-            .child(search_field(self.filter.clone(), &theme).text_color(theme.text_primary))
+            .child(
+                search_field(self.filter.clone(), &theme)
+                    .h(search_height(&theme))
+                    .px(DynamicSpacing::Base20.px(&theme))
+                    .border_b_1()
+                    .border_color(theme.hairline())
+                    .text_color(theme.text_primary),
+            )
             .child(list)
             // footer — the palette is new chrome; name the keys once, quietly.
             .child(
                 div()
                     .h(px(metrics.footer_h))
-                    .px(picker::search_padding_x(&theme))
+                    .px(DynamicSpacing::Base20.px(&theme))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -962,13 +1014,12 @@ impl Render for CommandPalette {
             );
 
         // ── scrim layer ──
-        let scrim = theme.scrim();
         div()
             .id("command-palette-layer")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(scrim)
+            .child(crate::ui::dialog::scrim_tint(theme.scrim(), &theme))
             .px(DynamicSpacing::Base24.px(&theme))
             .pt(px(top))
             .flex()
@@ -1008,14 +1059,13 @@ fn render_row(
         )),
         &theme,
     );
-    row.h(picker::entry_height(&theme))
+    row.h(row_height(&theme))
         .border_1()
         .border_color(gpui::transparent_black())
         .flex_none()
         .cursor_pointer()
         .lift(&theme, Lift::default())
         .cursor(highlighted, theme.selected_wash())
-        .cursor_edge(theme.border_strong)
         .pressed_state(&theme, PressedRamp::Wash)
         // Moving the pointer over a row moves the keyboard highlight; click
         // activates it. `on_mouse_move` (not `on_hover`) so a scroll that
@@ -1060,16 +1110,7 @@ fn render_row(
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_weight(if highlighted {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if highlighted {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        })
+                        .text_color(theme.text_primary)
                         .child(label),
                 )
                 .when_some(detail, |row, detail| {
@@ -1088,8 +1129,12 @@ fn render_row(
         )
         .when_some(shortcut, |row, shortcut| {
             row.child(
-                chord_keycap(shortcut, DynamicSpacing::Base08, &theme)
-                    .ml(context_menu::keybinding_gap(&theme) - list_item::content_gap(&theme)),
+                div()
+                    .flex_none()
+                    .ml(context_menu::keybinding_gap(&theme) - list_item::content_gap(&theme))
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(theme.text_muted)
+                    .child(shortcut),
             )
         })
 }
@@ -1298,6 +1343,9 @@ mod tests {
             project_panel_visible: false,
             can_choose_model: false,
             can_choose_thinking: false,
+            fast_mode: None,
+            can_open_tree: false,
+            has_local_session: false,
             mcp_servers,
         }
     }

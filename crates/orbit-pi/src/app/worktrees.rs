@@ -20,7 +20,7 @@ use gpui::{AnyElement, MouseDownEvent, MouseUpEvent};
 
 use super::*;
 use crate::ui::chip::{ChipButton, ChipStyle};
-use crate::ui::button::{IconButton, IconButtonVariant};
+use crate::ui::button::{IconButton};
 use crate::ui::confirm::ConfirmPrompt;
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::popover::row_menu;
@@ -67,7 +67,7 @@ impl OrbitApp {
         self.computer_enlarged = false;
         self.settings_open = false;
         self.close_files(cx);
-        self.sidepane.update(cx, |pane, cx| pane.close(cx));
+        self.close_review(cx);
         self.refresh_worktrees(cx);
         self.sync_terminal_active(cx);
         cx.notify();
@@ -1556,6 +1556,7 @@ impl OrbitApp {
                         None,
                         Some(self.settings_toggle(
                             "worktree-run-setup-auto",
+                            tr!("worktree.settings.run_setup_auto"),
                             self.worktree_config.run_setup_auto,
                             theme,
                             this.clone(),
@@ -1569,6 +1570,7 @@ impl OrbitApp {
                         None,
                         Some(self.settings_toggle(
                             "worktree-open-after-create",
+                            tr!("worktree.settings.open_after_create"),
                             self.worktree_config.open_after_create,
                             theme,
                             this.clone(),
@@ -1587,7 +1589,7 @@ impl OrbitApp {
         input: &Entity<ComposerInput>,
         theme: &Theme,
     ) -> AnyElement {
-        TextField::new(input.clone(), theme.background)
+        TextField::new(input.clone())
             .render(theme)
             .w(px(240.))
             .into_any_element()
@@ -1864,8 +1866,10 @@ impl OrbitApp {
                                 px(0.),
                                 ButtonSize::Medium.height(&theme) + popover::MENU_OFFSET,
                             ))
-                            .child(deferred(
-                                picker_surface(div(), &theme)
+                            .child(deferred(crate::ui::popover::popover_enter_from(
+                                Anchor::TopRight,
+                                "worktrees-advanced-in",
+                                div().child(picker_surface(div(), &theme)
                                     .debug_selector(|| "worktrees-advanced-popup".to_string())
                                     .w(px(240.))
                                     .py(picker::list_padding_y(&theme))
@@ -1930,13 +1934,14 @@ impl OrbitApp {
                                         theme,
                                         this,
                                         |app, cx| app.repair_worktrees(cx),
-                                    )),
-                            )),
+                                    ))),
+                                &theme,
+                            ))),
                     ),
             );
         }
         control = control.child(
-            ChipButton::new("worktrees-advanced", ChipStyle::Outlined { inset: false })
+            ChipButton::new("worktrees-advanced", ChipStyle::Select)
                 .selector("worktrees-advanced")
                 .label(tr!("worktree.page.advanced"))
                 .open(open)
@@ -2095,7 +2100,6 @@ impl OrbitApp {
             return None;
         }
         let dismiss = IconButton::new("worktrees-howto-dismiss", "icons/x.svg")
-            .variant(IconButtonVariant::Glass)
             .tip(tr!("common.dismiss"))
             .on_mouse_up(&theme, move |_, _, cx| {
             this.update(cx, |app, cx| {
@@ -2398,7 +2402,7 @@ impl OrbitApp {
     /// The shared dialog card frame.
     fn worktree_dialog_card(&self, title: String, theme: Theme, body: AnyElement) -> AnyElement {
         let theme = theme.for_floating();
-        modal_card(&theme)
+        modal_card(&theme, title.clone())
             .w(px(520.))
             .max_h(px(560.))
             .child(crate::ui::dialog::modal_header(&theme, title, None))
@@ -2485,14 +2489,14 @@ impl OrbitApp {
                     &theme,
                     tr!("working_folder.clone_url"),
                     None,
-                    TextField::new(self.clone_url_input.clone(), theme.background).render(&theme),
+                    TextField::new(self.clone_url_input.clone()).render(&theme),
                 ))
                 .children(self.clone_repo_suggestions(theme, this.clone(), cx))
                 .child(worktree_field(
                     &theme,
                     tr!("working_folder.clone_name"),
                     None,
-                    TextField::new(self.clone_name_input.clone(), theme.background).render(&theme),
+                    TextField::new(self.clone_name_input.clone()).render(&theme),
                 ))
                 .child(worktree_field(
                     &theme,
@@ -2521,14 +2525,7 @@ impl OrbitApp {
                 ))
                 .children(self.worktree_dialog_error(theme))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(modal::footer_gap(&theme))
-                        .border_t_1()
-                        .border_color(theme.hairline())
-                        .pt(modal::footer_padding(&theme))
+                    worktree_footer_band(&theme)
                         .child(clone_dialog_button(
                             "clone-dialog-cancel",
                             tr!("view.cancel"),
@@ -2576,7 +2573,7 @@ impl OrbitApp {
             &theme,
             tr!("worktree.field.name"),
             Some(&tr!("worktree.field.name_hint")),
-            TextField::new(self.worktree_name_input.clone(), theme.background).render(&theme),
+            TextField::new(self.worktree_name_input.clone()).render(&theme),
         );
         let mode = self.worktree_branch_mode;
         let mut branch_section = div()
@@ -2619,11 +2616,11 @@ impl OrbitApp {
         if mode == WorktreeBranchMode::New {
             branch_section = branch_section
                 .child(
-                    TextField::new(self.worktree_branch_input.clone(), theme.background)
+                    TextField::new(self.worktree_branch_input.clone())
                         .render(&theme),
                 )
                 .child(
-                    TextField::new(self.worktree_start_input.clone(), theme.background)
+                    TextField::new(self.worktree_start_input.clone())
                         .render(&theme),
                 )
                 .child(
@@ -2771,6 +2768,7 @@ impl OrbitApp {
                 .gap(DynamicSpacing::Base08.px(&theme))
                 .child(self.settings_toggle(
                     "worktree-create-run-setup",
+                    tr!("worktree.settings.run_setup_auto"),
                     self.worktree_run_setup,
                     theme,
                     this.clone(),
@@ -2883,7 +2881,7 @@ impl OrbitApp {
             &theme,
             tr!("worktree.field.new_name"),
             Some(&tr!("worktree.field.rename_hint")),
-            TextField::new(self.worktree_field_input.clone(), theme.background).render(&theme),
+            TextField::new(self.worktree_field_input.clone()).render(&theme),
         );
         let footer = worktree_dialog_footer(
             theme,
@@ -2919,7 +2917,7 @@ impl OrbitApp {
             &theme,
             tr!("worktree.field.destination"),
             Some(&tr!("worktree.field.move_hint")),
-            TextField::new(self.worktree_field_input.clone(), theme.background).render(&theme),
+            TextField::new(self.worktree_field_input.clone()).render(&theme),
         );
         let footer = worktree_dialog_footer(
             theme,
@@ -3022,14 +3020,7 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
     ) -> AnyElement {
         let theme = theme.for_floating();
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(modal::footer_gap(&theme))
-            .border_t_1()
-            .border_color(theme.hairline())
-            .pt(modal::footer_padding(&theme))
+        let footer = worktree_footer_band(&theme)
             .child(worktree_text_button(
                 "worktree-unavailable-dismiss",
                 tr!("common.dismiss"),
@@ -3105,14 +3096,7 @@ impl OrbitApp {
     ) -> AnyElement {
         let theme = theme.for_floating();
         let path = path.to_path_buf();
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(modal::footer_gap(&theme))
-            .border_t_1()
-            .border_color(theme.hairline())
-            .pt(modal::footer_padding(&theme))
+        let footer = worktree_footer_band(&theme)
             .child(worktree_text_button(
                 "worktree-bi-cancel",
                 tr!("view.cancel"),
@@ -3791,7 +3775,9 @@ impl OrbitApp {
             Some(crate::working_folder::Location::Broken(_)) => "icons/alert-circle.svg",
             None => "icons/monitor.svg",
         };
-        let chip = ChipButton::new("status-work-in", ChipStyle::Quiet)
+        let chip = ChipButton::new("status-work-in", ChipStyle::Picker)
+            // One height with the project and branch controls beside it.
+            .size(ButtonSize::Medium)
             .selector("status-work-in")
             .icon(icon_path)
             .label(label.clone())
@@ -3802,8 +3788,8 @@ impl OrbitApp {
             .on_mouse_up(&theme, cx.listener(Self::on_work_in_trigger_click));
         let popup = self.work_in_popup(opens_below, cx);
         Some(if opens_below {
-            // The menu hangs from the chip's bottom-right corner, so it grows
-            // back into the composer from the header's trailing edge.
+            // On the new-task page the composer is mid-page, so the menu opens
+            // into the room under it.
             div()
                 .relative()
                 .child(chip)
@@ -3903,7 +3889,7 @@ impl OrbitApp {
         let menu = div().child(popup).children(flyout);
         Some(if opens_below {
             crate::ui::popover::dropdown_below(
-                crate::ui::popover::DropdownAlign::End,
+                crate::ui::popover::DropdownAlign::Start,
                 crate::theme::tokens::popover::MENU_OFFSET,
                 menu,
                 "anchored_popover-in-9",
@@ -3989,7 +3975,13 @@ impl OrbitApp {
                 .position_mode(gpui::AnchoredPositionMode::Window)
                 .position(point(x, y))
                 .snap_to_window_with_margin(crate::theme::tokens::popover::WINDOW_MARGIN)
-                .child(surface)
+                // It opens beside its row, so it travels sideways out of it.
+                .child(crate::ui::popover::popover_enter_from(
+                    Anchor::LeftCenter,
+                    "work-in-worktrees-in",
+                    div().child(surface),
+                    theme,
+                ))
                 .into_any_element(),
         )
     }
@@ -4174,7 +4166,7 @@ impl OrbitApp {
                     header.child(
                         div()
                             .flex_none()
-                            .pr(DynamicSpacing::Base06.px(theme))
+                            .pr(crate::theme::tokens::list::sub_header_inset_x(theme))
                             .child(crate::ui::chip::experimental_tag(theme)),
                     )
                 })
@@ -4425,7 +4417,7 @@ fn worktree_row_menu(
             }
         })
         .child(body);
-    row_menu(menu.at, Anchor::TopRight, ButtonSize::Compact.height(&theme) + popover::MENU_OFFSET, popup)
+    row_menu(menu.at, Anchor::TopRight, ButtonSize::Compact.height(&theme) + popover::MENU_OFFSET, popup, "worktree-menu-in", &theme)
 }
 
 /// The worktree state marker: locked / prunable / main / linked.
@@ -4554,14 +4546,7 @@ where
     C: Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
     P: Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
 {
-    div()
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(modal::footer_gap(&theme))
-        .border_t_1()
-        .border_color(theme.hairline())
-        .pt(modal::footer_padding(&theme))
+    worktree_footer_band(&theme)
         .child(worktree_text_button(
             "worktree-dialog-cancel",
             cancel_label,
@@ -4579,6 +4564,14 @@ where
         .into_any_element()
 }
 
+/// The dialog's action band. It sits inside the padded, scrolling body, so it
+/// takes the body's padding back to reach the card's edges.
+fn worktree_footer_band(theme: &Theme) -> gpui::Div {
+    crate::ui::dialog::modal_footer(theme)
+        .mx(-modal::header_padding_x(theme))
+        .mb(-modal::header_padding_bottom(theme))
+}
+
 fn clone_dialog_button<F>(
     id: &'static str,
     label: String,
@@ -4592,12 +4585,13 @@ where
     F: Fn(&mut OrbitApp, &mut Window, &mut Context<OrbitApp>) + 'static,
 {
     let variant = if primary {
-        ButtonVariant::Tinted
+        ButtonVariant::Tertiary
     } else {
         ButtonVariant::Secondary
     };
     let focus_target = focus.clone();
     Button::new(id, variant)
+        .size(ButtonSize::Large)
         .label(label)
         .on_mouse_up(&theme, move |_, window, cx| {
             cx.stop_propagation();
@@ -4621,6 +4615,7 @@ where
     F: Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
 {
     Button::new(id, ButtonVariant::Secondary)
+        .size(ButtonSize::Large)
         .label(label)
         .faded(&theme, move |button| button.on_mouse_up(MouseButton::Left, move |_, _, cx| {
             this.update(cx, |app, cx| action(app, cx));
@@ -4655,7 +4650,8 @@ fn worktree_primary_button<F>(
 where
     F: Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
 {
-    Button::new(id, ButtonVariant::Tinted)
+    Button::new(id, ButtonVariant::Tertiary)
+        .size(ButtonSize::Large)
         .label(label)
         .on_mouse_up(&theme, move |_, _, cx| {
             this.update(cx, |app, cx| action(app, cx));
@@ -4711,7 +4707,7 @@ fn worktree_mode_chip<F>(
 where
     F: Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
 {
-    ChipButton::new(id, ChipStyle::Outlined { inset: false })
+    ChipButton::new(id, ChipStyle::Select)
         .size(ButtonSize::Default)
         .label(label)
         .selected(selected)

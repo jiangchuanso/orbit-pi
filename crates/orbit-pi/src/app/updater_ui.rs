@@ -13,7 +13,6 @@ use crate::theme::tokens::{
     button, looping, modal, ButtonSize, DynamicSpacing, IconSize, TextSize,
 };
 use crate::ui::prelude::*;
-use crate::ui::tooltip::Tooltip;
 use crate::updater::{UpdateStatus, UpdaterEvent, UpdaterState};
 
 /// The sidebar updater pill: a `ButtonSize::Compact` disc at rest (the
@@ -432,7 +431,7 @@ impl OrbitApp {
                 .rounded_full()
                 .raised(theme.action, &theme)
                 .cursor_default()
-                .tooltip(move |_, cx| cx.new(|_| Tooltip::new(label.clone())).into())
+                .tip(label)
                 .child(crate::ui::prelude::spinner(
                     ElementId::NamedInteger("update-spin".into(), 0),
                     ButtonSize::Compact.icon_size().px(&theme),
@@ -460,10 +459,7 @@ impl OrbitApp {
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
             .lift(&theme, Lift::dimmed())
-            .tooltip({
-                let label = label.clone();
-                move |_, cx| cx.new(|_| Tooltip::new(label.clone())).into()
-            })
+            .tip(label.clone())
             .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                 this.set_updater_button_hovered(*hovering, cx);
             }))
@@ -589,6 +585,7 @@ impl OrbitApp {
     ) -> AnyElement {
         switch(
             "settings-automatic-updates",
+            tr!("updater_ui.automatic_updates"),
             self.automatic_updates_enabled,
             &theme,
             move |_, cx| {
@@ -617,14 +614,14 @@ impl OrbitApp {
                 icon_button_frame(
                     div().id("settings-update-action"),
                     &theme,
-                    ButtonSize::Medium,
+                    ButtonSize::Large,
                 )
                 .group(BUTTON_GROUP)
                 .raised(theme.action, &theme)
                 .cursor_pointer()
                 .lift(&theme, Lift::action(&theme))
                 .pressed_state(&theme, PressedRamp::Action)
-                .tooltip(move |_, cx| cx.new(|_| Tooltip::new(label.clone())).into())
+                .tip(label)
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     this.update(cx, |app, cx| app.open_update_details(cx));
                 })
@@ -636,17 +633,19 @@ impl OrbitApp {
                 .into_any_element()
             }
             UpdateStatus::Downloading => Button::new("settings-update-action", ButtonVariant::Secondary)
+                .size(ButtonSize::Large)
                 .label(tr!("updater_ui.downloading"))
                 .loading(true)
                 .render(&theme)
                 .into_any_element(),
             UpdateStatus::Updating => Button::new("settings-update-action", ButtonVariant::Secondary)
+                .size(ButtonSize::Large)
                 .label(tr!("updater_ui.updating"))
                 .loading(true)
                 .render(&theme)
                 .into_any_element(),
             UpdateStatus::Idle => Button::keyed("settings-update-action", ButtonVariant::Secondary)
-.size(ButtonSize::Medium)
+.size(ButtonSize::Large)
 .render(&theme)
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 this.update(cx, |app, cx| app.begin_update_check(cx));
@@ -715,7 +714,7 @@ impl OrbitApp {
             title = tr!("updater_ui.version_history");
         }
 
-        let mut card = modal_card(&theme)
+        let mut card = modal_card(&theme, title.clone())
             .id("update-dialog-card")
             .w(card_width)
             .max_h(card_max_height)
@@ -894,13 +893,7 @@ impl OrbitApp {
                 _ => tr!("settings.close"),
             }
         };
-        let mut footer = div()
-            .px(modal::footer_padding(&theme))
-            .py(modal::footer_padding(&theme))
-            .flex_none()
-            .flex()
-            .justify_end()
-            .gap(modal::footer_gap(&theme));
+        let mut footer = crate::ui::dialog::modal_footer(&theme);
         if !self.updater_history_open
             && !self.updater_history.is_empty()
             && matches!(
@@ -1296,7 +1289,7 @@ fn update_dialog_body(theme: Theme, content: AnyElement) -> AnyElement {
     div()
         .id("update-dialog-body")
         .debug_selector(|| "update-dialog-body".to_string())
-        .px(modal::section_padding_x(&theme, false))
+        .px(modal::section_padding_x(&theme))
         .pb(modal::section_padding_bottom(&theme))
         .flex()
         .flex_1()
@@ -1548,7 +1541,7 @@ mod tests {
             "the probe stands in for the modal card"
         );
         assert!(
-            copy.right() <= card.right() - modal::section_padding_x(&Theme::dark(), false),
+            copy.right() <= card.right() - modal::section_padding_x(&Theme::dark()),
             "long copy must wrap inside the card padding: copy {copy:?}, card {card:?}"
         );
     }

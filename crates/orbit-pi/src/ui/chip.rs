@@ -1,55 +1,36 @@
-//! Chips, badges and pills: compact labels. A [`Badge`] reports a state and
-//! never acts; a [`Pill`] reports a state with a leading glyph (a status, a
-//! count); a [`ChipButton`] is a trigger that opens a picker.
+//! Badges and pickers. A [`Badge`] reports a state and never acts; a
+//! [`ChipButton`] is a trigger that opens a picker.
 //!
-//! A badge reports; it never acts. Anything a user presses is a
-//! [`crate::ui::button::Button`] (or a chip trigger), so a decorative label
-//! can never be mistaken for a control. The tone is the caller's: ref kinds,
-//! provider states and file types own their colours, which the design system
-//! allows for content that carries meaning in its hue — the badge owns only
-//! the geometry and type.
+//! Anything a user presses is a [`crate::ui::button::Button`] (or a picker), so
+//! a decorative label can never be mistaken for a control. A badge takes one of
+//! five tones. Content that carries meaning in its own hue (a run state, a
+//! file's status) may pass that ink through [`Badge::tinted`].
 
 use gpui::{
-    div, AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement, Pixels, SharedString, Styled, Window,
+    div, prelude::FluentBuilder as _, AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 
-use crate::motion::{Lift, LiftExt};
-use crate::motion::Hover;
+use crate::motion::{Hover, Lift, LiftExt};
+use crate::ui::a11y::{toggled, A11yExt};
 use crate::theme::{
-    tokens::{ButtonSize, DynamicSpacing, IconSize, RaisedExt, TextSize},
-    Theme,
+    tokens::{button, ButtonSize, DynamicSpacing, IconSize, Radius, RaisedExt, TextSize, LABEL_LINE_HEIGHT},
+    Theme, Tone,
 };
 use crate::ui::button::button_frame;
 use crate::ui::icon::{dropdown_chevron, icon};
-use crate::ui::style::control::{StatefulControlExt, TipExt};
-
-/// How a badge carries its tone.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum BadgeFill {
-    /// A tinted face behind the ink (provider state, plan tier).
-    Solid(Hsla),
-    /// A hairline in the tone, no face (git refs).
-    Outline(Hsla),
-    /// A raised face inside a neutral hairline (a file's save state): the
-    /// tone lives in the ink, not the frame.
-    Framed { face: Hsla, edge: Hsla },
-}
+use crate::ui::style::control::{TipExt, DISABLED_DIM};
 
 /// The "Experimental" tag on a feature that is not stable yet (remote SSH
-/// sessions): an outline badge in the warning tone. The word carries the
+/// sessions): a badge in the warning tone. The word carries the
 /// meaning; the tone only reinforces it.
 pub(crate) fn experimental_badge(theme: &Theme) -> AnyElement {
     gpui::div()
         .flex_none()
         .debug_selector(|| "experimental-badge".to_string())
         .child(
-            Badge::new(
-                tr!("common.experimental"),
-                theme.warning,
-                BadgeFill::Outline(theme.warning),
-            )
-            .render(theme),
+            Badge::new(tr!("common.experimental"), Tone::Warning).render(theme),
         )
         .into_any_element()
 }
@@ -69,158 +50,112 @@ pub(crate) fn experimental_tag(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A one-line capsule at Compact height with XSmall medium ink.
+/// The wash behind a badge whose ink is the caller's own.
+const TINTED_WASH: f32 = 0.12;
+
+/// A short label on something else, 18px tall: a state, a count, a source.
+/// [`Self::bare`] drops the box for a status in a row, where the mark carries
+/// the tone and the word stays in body ink.
 pub(crate) struct Badge {
-    label: SharedString,
-    ink: Hsla,
-    fill: BadgeFill,
+    label: AnyElement,
+    tone: Tone,
+    ink: Option<Hsla>,
     leading: Option<AnyElement>,
+    bare: bool,
 }
 
 impl Badge {
-    pub(crate) fn new(label: impl Into<SharedString>, ink: Hsla, fill: BadgeFill) -> Self {
+    pub(crate) fn new(label: impl Into<SharedString>, tone: Tone) -> Self {
+        Self::with_content(label.into().into_any_element(), tone)
+    }
+
+    /// A number whose digits roll as it changes.
+    pub(crate) fn count(count: usize, tone: Tone) -> Self {
+        Self::with_content(
+            crate::ui::text::number("badge-count", count.to_string()).into_any_element(),
+            tone,
+        )
+    }
+
+    /// A badge in the content's own hue.
+    pub(crate) fn tinted(label: impl Into<SharedString>, ink: Hsla) -> Self {
         Self {
-            label: label.into(),
-            ink,
-            fill,
-            leading: None,
+            ink: Some(ink),
+            ..Self::new(label, Tone::Neutral)
         }
     }
 
-    /// A highlighted attribute, such as a plan or a recommended choice.
-    pub(crate) fn accent(label: impl Into<SharedString>, theme: &Theme) -> Self {
-        Self::new(
+    fn with_content(label: AnyElement, tone: Tone) -> Self {
+        Self {
             label,
-            theme.accent_text,
-            BadgeFill::Solid(theme.accent.opacity(0.12)),
-        )
+            tone,
+            ink: None,
+            leading: None,
+            bare: false,
+        }
     }
 
-    pub(crate) fn error(label: impl Into<SharedString>, theme: &Theme) -> Self {
-        Self::new(
-            label,
-            theme.error,
-            BadgeFill::Solid(theme.error.opacity(0.12)),
-        )
-    }
-
-    /// A glyph before the label (a lock on a read-only file), sized
-    /// `IconSize::Indicator`.
+    /// A mark before the label, sized `IconSize::Indicator` (`XSmall` when
+    /// [`Self::bare`]).
     pub(crate) fn leading(mut self, leading: impl IntoElement) -> Self {
         self.leading = Some(leading.into_any_element());
         self
     }
 
-    pub(crate) fn render(mut self, theme: &Theme) -> AnyElement {
-        let label = self.label.clone();
+    /// No box: a mark and a word on the row's own surface.
+    pub(crate) fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
+    /// The finished badge, for a caller that adds an id, a selector or a tip.
+    pub(crate) fn element(mut self, theme: &Theme) -> gpui::Div {
         let leading = self.leading.take();
-        self.frame(theme)
-            .gap(DynamicSpacing::Base04.px(theme))
-            .children(leading)
-            .child(label)
-            .into_any_element()
+        let label = std::mem::replace(&mut self.label, gpui::Empty.into_any_element());
+        self.frame(theme).children(leading).child(label)
+    }
+
+    pub(crate) fn render(self, theme: &Theme) -> AnyElement {
+        self.element(theme).into_any_element()
     }
 
     fn frame(&self, theme: &Theme) -> gpui::Div {
         let el = div()
             .flex_none()
-            .h(ButtonSize::Compact.height(theme))
-            .px(DynamicSpacing::Base06.px(theme))
-            .rounded_full()
             .flex()
             .items_center()
             .whitespace_nowrap()
-            .text_size(TextSize::XSmall.px(theme))
+            .text_size(TextSize::Small.px(theme))
+            .line_height(gpui::relative(LABEL_LINE_HEIGHT));
+        if self.bare {
+            return el
+                .gap(DynamicSpacing::Base06.px(theme))
+                .text_color(theme.text_secondary);
+        }
+        let (ink, wash) = match self.ink {
+            Some(ink) => (ink, ink.opacity(TINTED_WASH)),
+            None => (theme.tone_ink(self.tone), theme.tone_wash(self.tone)),
+        };
+        el.h(ButtonSize::Compact.height(theme))
+            .px(theme.ui_px(5.))
+            .gap(DynamicSpacing::Base04.px(theme))
+            .rounded(Radius::Compact.px(theme))
+            .bg(wash)
             .font_weight(FontWeight::MEDIUM)
-            .text_color(self.ink);
-        match self.fill {
-            BadgeFill::Solid(face) => el.bg(face),
-            BadgeFill::Outline(edge) => el.border_1().border_color(edge),
-            BadgeFill::Framed { face, edge } => el.bg(face).border_1().border_color(edge),
-        }
+            .text_color(ink)
     }
 }
 
-/// A status read-out: a leading glyph (an icon, a live spinner) and a short
-/// label in one tone. Like a [`Badge`] it reports and never acts.
-///
-/// Two shapes, decided by whether it has a face:
-///
-/// - **bare** — glyph and Small label on the row's own surface (an MCP
-///   server's connection state);
-/// - **faced** ([`Pill::face`]) — a fully rounded capsule at a button height,
-///   XSmall label, tighter gap (the composer's queued-messages count).
-pub(crate) struct Pill {
-    label: AnyElement,
-    ink: Hsla,
-    leading: Option<AnyElement>,
-    face: Option<(Hsla, ButtonSize)>,
-}
-
-impl Pill {
-    pub(crate) fn new(label: impl Into<SharedString>, ink: Hsla) -> Self {
-        Self::with_content(label.into().into_any_element(), ink)
-    }
-
-    pub(crate) fn count(count: usize, ink: Hsla) -> Self {
-        Self::with_content(crate::ui::text::number("pill-count", count.to_string()).into_any_element(), ink)
-    }
-
-    fn with_content(label: AnyElement, ink: Hsla) -> Self {
-        Self {
-            label,
-            ink,
-            leading: None,
-            face: None,
-        }
-    }
-
-    /// The glyph before the label, sized by the caller (`IconSize::XSmall`).
-    pub(crate) fn leading(mut self, leading: impl IntoElement) -> Self {
-        self.leading = Some(leading.into_any_element());
-        self
-    }
-
-    /// A capsule face behind the pill, `size` tall.
-    pub(crate) fn face(mut self, fill: Hsla, size: ButtonSize) -> Self {
-        self.face = Some((fill, size));
-        self
-    }
-
-    /// The finished pill, for a caller that adds an id, a selector or a tip.
-    pub(crate) fn render(self, theme: &Theme) -> gpui::Div {
-        let el = div()
-            .flex()
-            .items_center()
-            .text_color(self.ink)
-            .children(self.leading)
-            .child(self.label);
-        match self.face {
-            Some((fill, size)) => el
-                .flex_none()
-                .h(size.height(theme))
-                .px(DynamicSpacing::Base06.px(theme))
-                .rounded_full()
-                .bg(fill)
-                .gap(DynamicSpacing::Base02.px(theme))
-                .text_size(TextSize::XSmall.px(theme)),
-            None => el
-                .gap(DynamicSpacing::Base04.px(theme))
-                .text_size(TextSize::Small.px(theme)),
-        }
-    }
-}
-
-/// What a trigger chip looks like.
+/// Where a trigger sits, which decides its look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChipStyle {
-    /// No frame of its own: sits in a toolbar (the composer's access,
-    /// workflow, model and thinking chips). The open fill and the hover wash
-    /// fade on `Motion::Interaction`; the caret turns.
-    Quiet,
-    /// A hairline and a raised face (Usage's filters). `inset` drops the face
-    /// to the canvas so it reads as a well inside a card.
-    Outlined { inset: bool },
+    /// In a toolbar (the composer's access, workflow, model and thinking
+    /// pickers): no face or edge at rest, a wash under the pointer and a
+    /// deeper one while its list is open.
+    Picker,
+    /// In a form or a filter row: the control face and edge of a field, with
+    /// the two-way chevron that says "one of a list".
+    Select,
 }
 
 /// A trigger chip: an optional glyph, an optional label and a caret, opening
@@ -250,6 +185,8 @@ pub(crate) struct ChipButton {
     label_tip: Option<SharedString>,
     applied: bool,
     subdued: bool,
+    placeholder: bool,
+    min_w: Option<Pixels>,
 }
 
 /// What a chip that is not a trigger reports.
@@ -259,6 +196,8 @@ enum ChipMark {
     Choice(bool),
     /// An independent on/off: `true` is on, and a check says so.
     Toggle(bool),
+    /// An independent on/off whose own glyph says which: no check, no fill.
+    Glyph(bool),
 }
 
 impl ChipMark {
@@ -272,10 +211,7 @@ impl ChipButton {
         Self {
             id: id.into(),
             style,
-            size: match style {
-                ChipStyle::Quiet => ButtonSize::Default,
-                ChipStyle::Outlined { .. } => ButtonSize::Medium,
-            },
+            size: ButtonSize::Medium,
             icon: None,
             label: None,
             label_max_w: None,
@@ -293,6 +229,8 @@ impl ChipButton {
             label_tip: None,
             applied: false,
             subdued: false,
+            placeholder: false,
+            min_w: None,
         }
     }
 
@@ -301,6 +239,21 @@ impl ChipButton {
     /// neighbour, not a second control. Open and lit still take primary ink.
     pub(crate) fn subdued(mut self) -> Self {
         self.subdued = true;
+        self
+    }
+
+    /// Nothing is chosen yet: the label is a prompt ("Choose base") or the
+    /// default the control follows, in a field's placeholder ink. It keeps that
+    /// ink while open and under the pointer, until a choice replaces it.
+    pub(crate) fn placeholder(mut self, placeholder: bool) -> Self {
+        self.placeholder = placeholder;
+        self
+    }
+
+    /// At least this wide, with the label at the start and the caret at the end,
+    /// so a column of selects shares both edges.
+    pub(crate) fn min_w(mut self, width: Pixels) -> Self {
+        self.min_w = Some(width);
         self
     }
 
@@ -319,8 +272,8 @@ impl ChipButton {
     }
 
     /// Make the chip a **choice** — one of several, like a radio — instead of
-    /// a trigger. The choice in force takes `surface_selected` and a strong
-    /// hairline, held under the pointer so hovering never reads as
+    /// a trigger. The choice in force takes the selected fill and the control
+    /// edge, held under the pointer so hovering never reads as
     /// deselecting it. No caret: a choice opens nothing.
     pub(crate) fn selected(mut self, selected: bool) -> Self {
         self.mark = Some(ChipMark::Choice(selected));
@@ -337,6 +290,15 @@ impl ChipButton {
         self
     }
 
+    /// Make the chip an on/off toggle whose **glyph** carries the state: the
+    /// caller swaps an outline for its filled form, as a favorite's star does.
+    /// The shape differs, not the color alone. No caret, check or fill.
+    pub(crate) fn glyph_toggle(mut self, on: bool) -> Self {
+        self.mark = Some(ChipMark::Glyph(on));
+        self.caret = false;
+        self
+    }
+
     /// Whether the chip shows the held "on" treatment (open trigger,
     /// selected choice or checked toggle).
     fn lit(&self) -> bool {
@@ -344,9 +306,9 @@ impl ChipButton {
     }
 
     /// A trigger whose filter is **in force** (a label picked, a scope
-    /// narrowed): the strong hairline and primary ink, with the caret and the
-    /// ordinary hover kept — it still opens its picker. Unlike
-    /// [`Self::selected`] it says nothing about the fill, so `open` still reads.
+    /// narrowed): primary ink, with the caret kept — it still opens its picker,
+    /// and only `open` turns the caret. A select takes the control edge; a
+    /// toolbar picker has no edge, so it holds the selected wash instead.
     pub(crate) fn applied(mut self, applied: bool) -> Self {
         self.applied = applied;
         self
@@ -364,8 +326,8 @@ impl ChipButton {
         self
     }
 
-    /// The trigger cannot open now (a run is in flight): the shared disabled
-    /// treatment, disabled ink, no hover and no handler. A disabled chip is
+    /// The trigger cannot open now (a run is in flight): the same chip dimmed,
+    /// with no hover and no handler. A disabled chip is
     /// never shown open.
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -434,18 +396,52 @@ impl ChipButton {
         self
     }
 
-    fn frame(&self, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-        let open = self.open;
+    /// The label's ink at rest; every state above rest is primary, except a
+    /// placeholder, which holds its own.
+    fn rest_ink(&self, theme: &Theme) -> Hsla {
+        if self.placeholder {
+            theme.text_muted
+        } else if self.lit() || self.style == ChipStyle::Select {
+            theme.text_primary
+        } else if self.subdued {
+            theme.text_muted
+        } else {
+            theme.text_secondary
+        }
+    }
+
+    /// The fill the chip holds at rest, `None` for a bare picker.
+    fn rest_fill(&self, theme: &Theme) -> Option<Hsla> {
         let marked = self.mark.is_some_and(ChipMark::on);
-        let mut el = button_frame(div().id(self.id.clone()), theme, self.size);
-        el = if self.disabled && self.style == ChipStyle::Quiet {
-            // A quiet chip has no frame at rest, so it gains none when
-            // disabled — only the ink drops (the ghost `Button` rule). A
-            // fill and hairline here split a flush pair such as the composer's
-            // "Model Level ▾" into two cramped boxes for the length of a run.
-            el.cursor_not_allowed().text_color(theme.text_disabled)
-        } else if self.disabled {
-            el.disabled_state(theme)
+        match self.style {
+            _ if marked => Some(theme.selected_wash()),
+            ChipStyle::Picker => (self.open || self.applied).then(|| theme.selected_wash()),
+            ChipStyle::Select if self.open => Some(theme.control_pressed()),
+            ChipStyle::Select => Some(theme.control()),
+        }
+    }
+
+    fn frame(&self, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+        let marked = self.mark.is_some_and(ChipMark::on);
+        let mut el = button_frame(div().id(self.id.clone()), theme, self.size)
+            .text_color(self.rest_ink(theme));
+        el = match self.style {
+            ChipStyle::Picker => el
+                .px(DynamicSpacing::Base08.px(theme).min(self.size.padding_x(theme)))
+                .rounded(button::icon_radius(self.size).px(theme)),
+            ChipStyle::Select => el
+                .border_color(if marked || self.applied {
+                    theme.border_control()
+                } else {
+                    theme.border_strong
+                })
+                .shadow(theme.control_shadow()),
+        };
+        if let Some(fill) = self.rest_fill(theme) {
+            el = el.bg(fill);
+        }
+        el = if self.disabled {
+            el.shadow_none().opacity(DISABLED_DIM).cursor_not_allowed()
         } else {
             el.cursor_pointer()
         };
@@ -455,45 +451,27 @@ impl ChipButton {
         if let Some(max_w) = self.max_w {
             el = el.max_w(max_w);
         }
+        if let Some(min_w) = self.min_w {
+            el = el.min_w(min_w);
+        }
         if let Some(selector) = self.selector.clone() {
             el = el.debug_selector(move || selector.to_string());
         }
-        el = match self.style {
-            _ if self.disabled => el,
-            ChipStyle::Quiet => el
-                .when_open(open, |el| {
-                    el.bg(theme.pressed_wash()).text_color(theme.text_primary)
-                })
-                .when_open(marked, |el| {
-                    el.bg(theme.selected_wash()).text_color(theme.text_primary)
-                }),
-            ChipStyle::Outlined { inset } => {
-                let face = if open {
-                    theme.pressed_wash()
-                } else if marked {
-                    theme.selected_wash()
-                } else if inset {
-                    theme.control_inset(theme.background)
-                } else {
-                    theme.control_face(theme.surface_elevated)
-                };
-                el.border_1()
-                    .border_color(if open || marked || self.applied {
-                        theme.border_strong
-                    } else {
-                        theme.hairline()
-                    })
-                    .raised(face, theme)
-            }
+        el = match (self.tip.clone(), self.label.clone()) {
+            (Some(tip), Some(label)) => el.labelled_tip(label, tip),
+            (Some(tip), None) => el.tip(tip),
+            (None, _) => el,
         };
-        if let Some(tip) = self.tip.clone() {
-            el = el.tip(tip);
-        }
-        el
+        el = match self.mark {
+            Some(ChipMark::Choice(on)) => el.role(Role::RadioButton).aria_toggled(toggled(on)),
+            Some(ChipMark::Toggle(on) | ChipMark::Glyph(on)) => el.role(Role::CheckBox).aria_toggled(toggled(on)),
+            // A trigger says whether its menu is open.
+            None => el.aria_expanded(self.open),
+        };
+        el.a11y_disabled(self.disabled)
     }
 
     fn content(self, el: gpui::Stateful<gpui::Div>, theme: &Theme) -> gpui::Stateful<gpui::Div> {
-        let lit = self.lit();
         let open = self.open;
         let check = (self.mark == Some(ChipMark::Toggle(true))).then(|| {
             icon(
@@ -503,28 +481,10 @@ impl ChipButton {
             )
             .into_any_element()
         });
-        let quiet = self.style == ChipStyle::Quiet;
-        let icon_ink = if self.disabled {
-            theme.text_disabled
-        } else if lit && !quiet {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        };
-        let label_ink = if self.disabled {
-            theme.text_disabled
-        } else if lit {
-            theme.text_primary
-        } else if self.subdued {
-            theme.text_muted
-        } else {
-            theme.text_secondary
-        };
-        let caret_ink = if open {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        };
+        let picker = self.style == ChipStyle::Picker;
+        let icon_ink = theme.text_secondary;
+        let caret_ink = if picker { theme.text_muted } else { theme.text_secondary };
+        let spread = self.min_w.is_some();
         let caret_id = SharedString::from(format!("{}-caret-turn", self.id));
         let leading = self.leading.or_else(|| {
             self.icon.map(|path| {
@@ -537,7 +497,9 @@ impl ChipButton {
                 // A chip is one line. Without this a CJK label, which may
                 // break between any two characters, has a one-glyph
                 // min-content width and folds when its row is tight.
-                let mut text = div().whitespace_nowrap().text_color(label_ink);
+                let mut text = div()
+                    .whitespace_nowrap()
+                    .when(spread, |text| text.flex_grow_1());
                 if self.mono {
                     text = text
                         .font_family(crate::theme::code_font_family())
@@ -562,11 +524,11 @@ impl ChipButton {
             }))
             .children(self.trailing)
             .children(self.caret.then(|| {
-                if quiet {
+                if picker {
                     dropdown_chevron(caret_id, open, IconSize::XSmall.px(theme), caret_ink, theme)
                 } else {
                     icon(
-                        "icons/chevron-down.svg",
+                        "icons/chevrons-up-down.svg",
                         IconSize::XSmall.px(theme),
                         caret_ink,
                     )
@@ -576,25 +538,29 @@ impl ChipButton {
     }
 
     fn finish(self, el: gpui::Stateful<gpui::Div>, theme: &Theme) -> AnyElement {
-        let quiet = self.style == ChipStyle::Quiet;
-        let open = self.open;
-        let marked = self.mark.is_some_and(ChipMark::on);
         let name = self.id.clone();
-        let disabled = self.disabled;
-        let el = self.content(el, theme);
-        if quiet && !disabled {
-            let hover = if marked {
-                Hover::over(Some(theme.selected_wash()), theme.selected_wash())
-            } else {
-                Hover::over(open.then_some(theme.pressed_wash()), theme.hover_wash())
-            };
-            crate::motion::hover(el, name, theme, hover)
+        let rest = self.rest_fill(theme);
+        let hover = if self.disabled {
+            Hover::none()
+        } else if self.open
+            || self.mark.is_some_and(ChipMark::on)
+            || (self.applied && self.style == ChipStyle::Picker)
+        {
+            // An open trigger, a selected choice, a checked toggle or a
+            // toolbar filter in force holds its fill under the pointer.
+            Hover::over(rest, rest.unwrap_or_else(|| theme.selected_wash()))
         } else {
-            // An open trigger, a selected choice or a checked toggle holds its
-            // fill under the pointer; everything else lifts its own face.
-            el.lift(theme, Lift::wash(theme).only_if(!disabled && !open && !marked))
-                .into_any_element()
-        }
+            let over = match self.style {
+                ChipStyle::Picker => theme.hover_wash(),
+                ChipStyle::Select => theme.control_hover(),
+            };
+            Hover::over(rest, over).with_ink(
+                self.rest_ink(theme),
+                if self.placeholder { theme.text_muted } else { theme.text_primary },
+            )
+        };
+        let el = self.content(el, theme);
+        crate::motion::hover(el, name, theme, hover)
     }
 
     pub(crate) fn on_mouse_up(
@@ -754,7 +720,7 @@ impl FileChip {
     }
 
     pub(crate) fn render(self, theme: &Theme) -> AnyElement {
-        use crate::ui::button::{IconButton, IconButtonVariant};
+        use crate::ui::button::IconButton;
         let remove_id = format!(
             "remove-{}",
             self.selector.clone().unwrap_or_else(|| format!("{}", self.id).into())
@@ -810,7 +776,6 @@ impl FileChip {
                     icon("icons/x.svg", IconSize::XSmall.px(theme), theme.text_muted),
                 )
                 .size(ButtonSize::Compact)
-                .variant(IconButtonVariant::Glass)
                 .tip(self.remove_tip.clone())
                 .on_mouse_up(theme, move |event, window, cx| {
                     // Nested in the chip: the chip's own open must not fire.
@@ -830,22 +795,10 @@ impl FileChip {
     }
 }
 
-/// `when` for a bool, without pulling `FluentBuilder` into every caller.
-trait WhenOpen: Sized {
-    fn when_open(self, open: bool, f: impl FnOnce(Self) -> Self) -> Self {
-        if open {
-            f(self)
-        } else {
-            self
-        }
-    }
-}
-
-impl<T> WhenOpen for T {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeId;
 
     fn fill_and_edge(chip: ChipButton, theme: &Theme) -> (Option<gpui::Fill>, Option<gpui::Hsla>) {
         let mut el = chip.frame(theme);
@@ -853,155 +806,113 @@ mod tests {
         (style.background.clone(), style.border_color)
     }
 
+    fn select() -> ChipButton {
+        ChipButton::new("c", ChipStyle::Select)
+    }
+
     #[test]
-    fn open_selected_and_checked_each_take_their_role_in_every_palette() {
-        for id in crate::theme::ThemeId::ALL {
+    fn open_selected_checked_and_applied_each_take_their_role() {
+        for id in ThemeId::ALL {
             let theme = Theme::for_id(id);
-            let chip = || ChipButton::new("c", ChipStyle::Outlined { inset: false });
-            let rest = fill_and_edge(chip(), &theme);
-            assert_eq!(rest, (Some(theme.surface_elevated.into()), Some(theme.hairline())), "{id:?}");
-            let open = fill_and_edge(chip().open(true), &theme);
-            assert_eq!(open, (Some(theme.surface_active.into()), Some(theme.border_strong)), "{id:?}");
-            for on in [chip().selected(true), chip().checked(true)] {
+            let rest = fill_and_edge(select(), &theme);
+            assert_eq!(rest, (Some(theme.control().into()), Some(theme.border_strong)), "{id:?}");
+            assert_eq!(
+                fill_and_edge(select().open(true), &theme),
+                (Some(theme.control_pressed().into()), Some(theme.border_strong)),
+                "{id:?}"
+            );
+            assert_eq!(
+                fill_and_edge(select().applied(true), &theme),
+                (Some(theme.control().into()), Some(theme.border_control())),
+                "{id:?}"
+            );
+            for on in [select().selected(true), select().checked(true)] {
                 assert_eq!(
                     fill_and_edge(on, &theme),
-                    (Some(theme.surface_selected.into()), Some(theme.border_strong)),
+                    (Some(theme.surface_selected.into()), Some(theme.border_control())),
                     "{id:?}"
                 );
             }
-            for off in [chip().selected(false), chip().checked(false)] {
+            for off in [select().selected(false), select().checked(false)] {
                 assert_eq!(fill_and_edge(off, &theme), rest, "{id:?}");
             }
         }
     }
 
+    /// An unset select reads like an empty field, open or not; a chosen value
+    /// takes body ink.
+    #[test]
+    fn an_unset_select_wears_placeholder_ink() {
+        for id in ThemeId::ALL {
+            let theme = Theme::for_id(id);
+            assert_eq!(select().rest_ink(&theme), theme.text_primary, "{id:?}");
+            for unset in [select().placeholder(true), select().placeholder(true).open(true)] {
+                assert_eq!(unset.rest_ink(&theme), theme.text_muted, "{id:?}");
+            }
+        }
+    }
+
+    /// A toolbar filter in force keeps its wash and says nothing about its
+    /// menu: the caret and the expanded state follow `open` alone.
+    #[test]
+    fn an_applied_picker_is_washed_but_not_open() {
+        for id in ThemeId::ALL {
+            let theme = Theme::for_id(id);
+            let picker = || ChipButton::new("c", ChipStyle::Picker);
+            assert_eq!(picker().rest_fill(&theme), None, "{id:?}");
+            let applied = picker().applied(true);
+            assert_eq!(applied.rest_fill(&theme), Some(theme.selected_wash()), "{id:?}");
+            assert_eq!(applied.rest_ink(&theme), theme.text_primary, "{id:?}");
+            assert!(applied.caret && !applied.open);
+        }
+    }
+
     #[test]
     fn choices_and_toggles_open_nothing() {
-        let chip = || ChipButton::new("c", ChipStyle::Outlined { inset: false });
-        assert!(chip().caret);
-        assert!(!chip().selected(true).caret);
-        assert!(!chip().checked(false).caret);
-        assert!(chip().checked(true).lit());
-        assert!(!chip().checked(false).lit());
+        assert!(select().caret);
+        assert!(select().applied(true).caret);
+        assert!(!select().selected(true).caret);
+        assert!(!select().checked(false).caret);
+        assert!(select().checked(true).lit());
+        assert!(select().applied(true).lit());
+        assert!(!select().checked(false).lit());
     }
 
+    /// Disabling a chip only dims it: no fill or edge appears, and its size
+    /// does not move. The composer's model and thinking pickers sit flush as
+    /// one setting and must not split into two boxes while a run is in flight.
     #[test]
-    fn an_applied_trigger_keeps_its_face_and_caret_but_takes_the_strong_edge() {
-        for id in crate::theme::ThemeId::ALL {
-            let theme = Theme::for_id(id);
-            let chip = || ChipButton::new("c", ChipStyle::Outlined { inset: false });
-            assert_eq!(
-                fill_and_edge(chip().applied(true), &theme),
-                (Some(theme.surface_elevated.into()), Some(theme.border_strong)),
-                "{id:?}"
-            );
-            assert_eq!(
-                fill_and_edge(chip().applied(true).open(true), &theme),
-                (Some(theme.surface_active.into()), Some(theme.border_strong)),
-                "{id:?}"
-            );
-        }
-        let applied = ChipButton::new("c", ChipStyle::Outlined { inset: false }).applied(true);
-        assert!(applied.caret);
-        assert!(applied.lit());
-    }
-    use crate::theme::ThemeId;
-
-    #[test]
-    fn a_disabled_chip_is_never_open_and_takes_the_disabled_treatment() {
+    fn a_disabled_chip_is_never_open_and_only_dims() {
         for id in ThemeId::ALL {
             let theme = Theme::for_id(id);
-            let outlined = ChipStyle::Outlined { inset: false };
-            let chip = ChipButton::new("c", outlined).disabled(true).open(true);
-            assert!(!chip.open, "{id:?}");
-            let mut frame = chip.frame(&theme);
-            let mut rest = ChipButton::new("r", outlined).frame(&theme);
-            assert_ne!(frame.style().background, Some(theme.surface_active.into()));
-            assert_ne!(frame.style().background, rest.style().background, "{id:?}");
-            assert_eq!(frame.style().text.color, Some(theme.text_disabled), "{id:?}");
-        }
-    }
-
-    /// A quiet chip is faceless at rest, so disabling it only drops the ink:
-    /// no fill and no visible edge appear, and its size does not move. The
-    /// composer's model and thinking chips sit flush as one setting and must
-    /// not split into two framed boxes while a run is in flight.
-    #[test]
-    fn a_disabled_quiet_chip_stays_faceless() {
-        for id in ThemeId::ALL {
-            let theme = Theme::for_id(id);
-            let chip = ChipButton::new("c", ChipStyle::Quiet).disabled(true).open(true);
-            assert!(!chip.open, "{id:?}");
-            let mut disabled = chip.frame(&theme);
-            let mut rest = ChipButton::new("q", ChipStyle::Quiet).frame(&theme);
-            let (disabled, rest) = (disabled.style(), rest.style());
-            assert_eq!(disabled.background, rest.background, "{id:?}");
-            assert_eq!(disabled.border_color, rest.border_color, "{id:?}");
-            assert_eq!(disabled.border_widths, rest.border_widths, "{id:?}");
-            assert_eq!(disabled.padding, rest.padding, "{id:?}");
-            assert_eq!(disabled.text.color, Some(theme.text_disabled), "{id:?}");
-        }
-    }
-
-    #[test]
-    fn a_faced_pill_is_a_capsule_and_a_bare_one_has_no_frame() {
-        for id in ThemeId::ALL {
-            let theme = Theme::for_id(id);
-            let mut faced = Pill::new("2", theme.text_muted)
-                .face(theme.surface_elevated, ButtonSize::Medium)
-                .render(&theme);
-            let mut bare = Pill::new("Connected", theme.success).render(&theme);
-            let (faced, bare) = (faced.style(), bare.style());
-            assert_eq!(
-                faced.background,
-                Some(theme.surface_elevated.into()),
-                "{id:?}"
-            );
-            assert!(faced.size.height.is_some(), "{id:?}");
-            assert!(bare.background.is_none(), "{id:?}");
-            assert!(bare.size.height.is_none(), "{id:?}");
-            assert_eq!(
-                bare.text.color,
-                Some(theme.success),
-                "{id:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn tinted_badges_keep_full_strength_label_ink_in_every_palette() {
-        for id in ThemeId::ALL {
-            let theme = Theme::for_id(id);
-            for (badge, ink, tint) in [
-                (Badge::accent("Pro", &theme), theme.accent_text, theme.accent),
-                (Badge::error("Missing", &theme), theme.error, theme.error),
-            ] {
-                let mut frame = badge.frame(&theme);
-                let style = frame.style();
-                assert_eq!(style.text.color, Some(ink), "{id:?}");
-                assert_eq!(style.background, Some(tint.opacity(0.12).into()), "{id:?}");
+            for style in [ChipStyle::Picker, ChipStyle::Select] {
+                let chip = ChipButton::new("c", style).disabled(true).open(true);
+                assert!(!chip.open, "{id:?}");
+                let mut off = chip.frame(&theme);
+                let mut rest = ChipButton::new("r", style).frame(&theme);
+                let (off, rest) = (off.style(), rest.style());
+                assert_eq!(off.background, rest.background, "{id:?} {style:?}");
+                assert_eq!(off.border_color, rest.border_color, "{id:?} {style:?}");
+                assert_eq!(off.border_widths, rest.border_widths, "{id:?} {style:?}");
+                assert_eq!(off.padding, rest.padding, "{id:?} {style:?}");
+                assert_eq!(off.opacity, Some(DISABLED_DIM), "{id:?} {style:?}");
             }
         }
     }
 
     #[test]
-    fn solid_and_outline_badges_share_one_geometry_in_every_palette() {
+    fn a_badge_tints_its_box_and_a_bare_one_has_none() {
         for id in ThemeId::ALL {
             let theme = Theme::for_id(id);
-            let mut outline =
-                Badge::new("main", theme.accent_text, BadgeFill::Outline(theme.accent))
-                    .frame(&theme);
-            let mut solid =
-                Badge::new("Pro", theme.action_fg, BadgeFill::Solid(theme.action)).frame(&theme);
-            let (outline, solid) = (outline.style(), solid.style());
-            assert_eq!(outline.size.height, solid.size.height, "{id:?}");
-            assert_eq!(outline.padding.left, solid.padding.left, "{id:?}");
-            assert_eq!(outline.corner_radii, solid.corner_radii, "{id:?}");
-            // Each fill carries its tone in exactly one channel.
-            assert!(outline.background.is_none(), "{id:?}");
-            assert_eq!(outline.border_color, Some(theme.accent), "{id:?}");
-            assert_eq!(solid.background, Some(theme.action.into()), "{id:?}");
-            assert!(solid.border_color.is_none(), "{id:?}");
+            for tone in [Tone::Neutral, Tone::Accent, Tone::Success, Tone::Warning, Tone::Error] {
+                let mut boxed = Badge::new("Merged", tone).frame(&theme);
+                let mut bare = Badge::new("Merged", tone).bare().frame(&theme);
+                let (boxed, bare) = (boxed.style(), bare.style());
+                assert_eq!(boxed.background, Some(theme.tone_wash(tone).into()), "{id:?}");
+                assert_eq!(boxed.text.color, Some(theme.tone_ink(tone)), "{id:?}");
+                assert!(bare.background.is_none(), "{id:?}");
+                assert!(bare.size.height.is_none(), "{id:?}");
+            }
         }
     }
 }

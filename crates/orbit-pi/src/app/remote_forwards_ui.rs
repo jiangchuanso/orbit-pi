@@ -301,11 +301,9 @@ impl OrbitApp {
                 .flex_col()
                 .gap(input::gap(&theme))
                 .child(
-                    input_label(label, &theme)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary),
+                    input_label(label, &theme),
                 )
-                .child(TextField::new(input, theme.background).render(&theme))
+                .child(TextField::new(input).render(&theme))
                 .children(hint.map(|hint| {
                     div()
                         .text_size(TextSize::Small.px(&theme))
@@ -330,15 +328,7 @@ impl OrbitApp {
         if let Some(error) = &editor.error {
             body = body.child(Banner::note(BannerTone::Error, error.clone(), &theme));
         }
-        let footer = div()
-            .flex_none()
-            .px(crate::theme::tokens::modal::footer_padding(&theme))
-            .py(crate::theme::tokens::modal::footer_padding(&theme))
-            .flex()
-            .items_center()
-            .gap(crate::theme::tokens::modal::footer_gap(&theme))
-            .border_t_1()
-            .border_color(theme.hairline())
+        let footer = crate::ui::dialog::modal_footer(&theme)
             .child(div().flex_1())
             .child({
                 let this = this.clone();
@@ -364,7 +354,7 @@ impl OrbitApp {
                     this.update(cx, |app, cx| app.save_remote_forward_editor(cx))
                 })
             });
-        let card = crate::ui::dialog::modal_card(&theme)
+        let card = crate::ui::dialog::modal_card(&theme, tr!("remote_ports.add_title", host = editor.host.name.clone()))
             .debug_selector(|| "remote-forward-dialog".to_string())
             .modal_width(px(460.))
             .max_h(relative(1.))
@@ -387,8 +377,7 @@ impl OrbitApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(crate::theme::tokens::modal::section_padding_x(
-                        &theme, false,
-                    ))
+                        &theme))
                     .py(DynamicSpacing::Base16.px(&theme))
                     .child(body),
             )
@@ -555,6 +544,7 @@ impl OrbitApp {
             }
         }
         orbit_rpc::hide_console(&mut command);
+        orbit_rpc::isolate_descriptors(&mut command);
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {

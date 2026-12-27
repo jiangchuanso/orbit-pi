@@ -3,8 +3,9 @@
 //!
 //! Every user-facing command is declared once in [`COMMANDS`] — its title,
 //! category, icon, search keywords, and the chord it advertises. [`BINDINGS`]
-//! is the keymap side of the same table: each row names a chord, a key
-//! context, and the command it runs, and [`key_bindings`] turns those rows
+//! is the keymap side of the same table: each row names a default chord, a key
+//! context, and the command it runs. [`crate::keybindings`] merges the
+//! person's changes over those rows, and [`key_bindings`] turns the result
 //! into gpui bindings. Display surfaces must render [`CommandSpec::shortcut`]
 //! (or [`crate::platform::shortcuts::label`] for raw chords) instead of
 //! hand-typing glyphs, so a chip cannot outlive the binding it describes.
@@ -15,10 +16,11 @@
 
 use gpui::KeyBinding;
 
+use crate::keybindings::{active, Row};
 use crate::platform::shortcuts;
 
 /// Stable identity for one app command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
     // Session
     NewSession,
@@ -38,6 +40,12 @@ pub enum CommandId {
     /// Fork the conversation before an earlier user message. Palette-only: the
     /// transcript's message footer is the pointer path to the same picker.
     RewindConversation,
+    /// Move to another branch of the open session.
+    OpenSessionTree,
+    OpenParentSession,
+    /// A new task that pi records as continuing the open session.
+    NewLinkedTask,
+    ExportSessionHtml,
     ExportVisibleTranscript,
     ExportVisibleTranscriptPdf,
     ExportLastResponsePdf,
@@ -47,6 +55,8 @@ pub enum CommandId {
     FocusComposer,
     ChooseModel,
     ChooseThinking,
+    CycleModel,
+    CycleThinking,
     /// Palette-only: the composer chip is the pointer path to the guard policy,
     /// and this is the keyboard one. It deliberately has no chord — see
     /// [`action_binding`].
@@ -55,6 +65,8 @@ pub enum CommandId {
     /// a plain div with a mouse handler, so without this the session's scope
     /// could not be changed from the keyboard at all.
     ChooseWorkflowMode,
+    /// Palette-only, like the two above. Listed only where the switch shows.
+    ToggleFastMode,
     /// Reopen the explicit project-trust decision for this workspace.
     TrustWorkspace,
     AbortRun,
@@ -96,6 +108,13 @@ pub enum CommandId {
     ReviewHunkPrev,
     ReviewExpandAll,
     ReviewCollapseAll,
+    /// Put the line cursor on the diff to comment from the keyboard. Also in
+    /// the palette, where it opens Review first.
+    ReviewComment,
+    ReviewExtendNext,
+    ReviewExtendPrev,
+    ReviewThreadNext,
+    ReviewThreadPrev,
     ReviewClose,
     // Git page tabs
     GitTabChanges,
@@ -177,14 +196,13 @@ pub struct CommandSpec {
     pub alt_chord: Option<&'static str>,
     /// Palette fuzzy-search keywords (never displayed).
     pub keywords: &'static str,
-    /// List in the command palette.
+    /// List in the command palette. Settings → Shortcuts lists them all.
     pub palette: bool,
-    /// List on Settings → Shortcuts.
-    pub help: bool,
 }
 
 impl CommandSpec {
-    /// Every advertised chord as its own display chip, primary first. The
+    /// Every advertised chord as its own display chip, primary first: the
+    /// spec's own, or every key in force once the person changed them. The
     /// palette opens on two, so a surface that draws keycaps gets both.
     pub fn shortcuts(&self) -> Vec<String> {
         match self.id {
@@ -194,6 +212,9 @@ impl CommandSpec {
                 shortcuts::label(shortcuts::FIRST_SESSION_SLOT),
                 shortcuts::label(shortcuts::LAST_SESSION_SLOT)
             )],
+            id if is_changed(id) => {
+                chords(id).iter().map(|chord| shortcuts::label(chord)).collect()
+            }
             _ => self
                 .chord
                 .into_iter()
@@ -241,14 +262,12 @@ const fn command(
         alt_chord: None,
         keywords,
         palette: true,
-        help: false,
     }
 }
 
-/// A chorded command: advertised in help as well as the palette.
+/// A command with a key of its own.
 const fn with_chord(mut spec: CommandSpec, chord: &'static str) -> CommandSpec {
     spec.chord = Some(chord);
-    spec.help = true;
     spec
 }
 
@@ -263,11 +282,10 @@ const fn with_alt_chord(mut spec: CommandSpec, alt_chord: &'static str) -> Comma
     spec
 }
 
-/// Context-local command (review tree, Git tabs): in the help reference,
+/// Context-local command (review tree, Git tabs): on Settings → Shortcuts,
 /// never in the palette.
 const fn help_only(mut spec: CommandSpec) -> CommandSpec {
     spec.palette = false;
-    spec.help = true;
     spec
 }
 
@@ -375,6 +393,34 @@ pub static COMMANDS: &[CommandSpec] = &[
         "rewind fork revert undo back earlier message prompt turn history",
     ),
     command(
+        CommandId::OpenSessionTree,
+        Session,
+        "icons/branch.svg",
+        "command_palette.session_tree",
+        "session tree branch branches switch go to message history navigate",
+    ),
+    command(
+        CommandId::OpenParentSession,
+        Session,
+        "icons/arrow-up.svg",
+        "command_palette.open_parent_session",
+        "open parent session source original forked cloned from",
+    ),
+    command(
+        CommandId::NewLinkedTask,
+        Session,
+        "icons/git-fork.svg",
+        "command_palette.new_linked_task",
+        "new linked task session continue parent child follow up",
+    ),
+    command(
+        CommandId::ExportSessionHtml,
+        Session,
+        "icons/file.svg",
+        "command_palette.export_session_html",
+        "export save share whole session html page web",
+    ),
+    command(
         CommandId::ExportVisibleTranscript,
         Session,
         "icons/file.svg",
@@ -437,6 +483,26 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
         shortcuts::CHOOSE_THINKING,
     ),
+    with_chord(
+        command(
+            CommandId::CycleModel,
+            Agent,
+            "icons/spark.svg",
+            "command_palette.cycle_model",
+            "cycle next model switch",
+        ),
+        shortcuts::CYCLE_MODEL,
+    ),
+    with_chord(
+        command(
+            CommandId::CycleThinking,
+            Agent,
+            "icons/thinking-auto.svg",
+            "command_palette.cycle_thinking",
+            "cycle next thinking level reasoning effort",
+        ),
+        shortcuts::CYCLE_THINKING,
+    ),
     // No chord, deliberately: the three agent-control chips spend the
     // available ones (⌘⇧M, ⌘⇧T), and a guard policy that decides whether the
     // agent may run a command without asking is worth reaching from the
@@ -455,6 +521,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         "icons/task.svg",
         "command_palette.choose_workflow_mode",
         "workflow mode plan build ask scope read only changes",
+    ),
+    with_alt_title(
+        command(
+            CommandId::ToggleFastMode,
+            Agent,
+            "icons/flash.svg",
+            "command_palette.turn_on_fast_mode",
+            "toggle fast mode speed priority service tier openai codex",
+        ),
+        "command_palette.turn_off_fast_mode",
     ),
     command(
         CommandId::TrustWorkspace,
@@ -790,6 +866,56 @@ pub static COMMANDS: &[CommandSpec] = &[
         "c",
     ),
     with_chord(
+        command(
+            CommandId::ReviewComment,
+            Review,
+            "icons/chat.svg",
+            "sidepane.comment_on_changes",
+            "review comment on changes lines diff feedback agent",
+        ),
+        "m",
+    ),
+    with_chord(
+        help_only(command(
+            CommandId::ReviewExtendNext,
+            Review,
+            "icons/arrow-down.svg",
+            "sidepane.extend_down",
+            "review comment extend selection lines down",
+        )),
+        "shift-down",
+    ),
+    with_chord(
+        help_only(command(
+            CommandId::ReviewExtendPrev,
+            Review,
+            "icons/arrow-up.svg",
+            "sidepane.extend_up",
+            "review comment extend selection lines up",
+        )),
+        "shift-up",
+    ),
+    with_chord(
+        help_only(command(
+            CommandId::ReviewThreadNext,
+            Review,
+            "icons/arrow-down.svg",
+            "sidepane.next_thread",
+            "review next open comment thread",
+        )),
+        "t",
+    ),
+    with_chord(
+        help_only(command(
+            CommandId::ReviewThreadPrev,
+            Review,
+            "icons/arrow-up.svg",
+            "sidepane.previous_thread",
+            "review previous open comment thread",
+        )),
+        "shift-t",
+    ),
+    with_chord(
         help_only(command(
             CommandId::ReviewClose,
             Review,
@@ -1060,6 +1186,16 @@ pub static BINDINGS: &[Binding] = &[
         id: CommandId::ChooseThinking,
     },
     Binding {
+        chord: shortcuts::CYCLE_MODEL,
+        context: None,
+        id: CommandId::CycleModel,
+    },
+    Binding {
+        chord: shortcuts::CYCLE_THINKING,
+        context: None,
+        id: CommandId::CycleThinking,
+    },
+    Binding {
         chord: shortcuts::REVIEW_CHANGES,
         context: None,
         id: CommandId::ReviewChanges,
@@ -1247,6 +1383,58 @@ pub static BINDINGS: &[Binding] = &[
         id: CommandId::ReviewCollapseAll,
     },
     Binding {
+        chord: "m",
+        context: Some("ReviewDiffTree"),
+        id: CommandId::ReviewComment,
+    },
+    Binding {
+        chord: "shift-down",
+        context: Some("ReviewDiffTree"),
+        id: CommandId::ReviewExtendNext,
+    },
+    Binding {
+        chord: "shift-up",
+        context: Some("ReviewDiffTree"),
+        id: CommandId::ReviewExtendPrev,
+    },
+    Binding {
+        chord: "t",
+        context: Some("ReviewDiffTree"),
+        id: CommandId::ReviewThreadNext,
+    },
+    Binding {
+        chord: "shift-t",
+        context: Some("ReviewDiffTree"),
+        id: CommandId::ReviewThreadPrev,
+    },
+    // On a thread's own controls, never around its text field: Enter and Space
+    // press what has the keyboard.
+    Binding {
+        chord: "down",
+        context: Some("ReviewThread"),
+        id: CommandId::ReviewTreeNext,
+    },
+    Binding {
+        chord: "up",
+        context: Some("ReviewThread"),
+        id: CommandId::ReviewTreePrev,
+    },
+    Binding {
+        chord: "t",
+        context: Some("ReviewThread"),
+        id: CommandId::ReviewThreadNext,
+    },
+    Binding {
+        chord: "shift-t",
+        context: Some("ReviewThread"),
+        id: CommandId::ReviewThreadPrev,
+    },
+    Binding {
+        chord: "escape",
+        context: Some("ReviewThread"),
+        id: CommandId::ReviewClose,
+    },
+    Binding {
         chord: "escape",
         context: Some("ReviewDiffTree"),
         id: CommandId::ReviewClose,
@@ -1260,6 +1448,46 @@ pub fn spec(id: CommandId) -> &'static CommandSpec {
         .iter()
         .find(|spec| spec.id == id)
         .unwrap_or_else(|| panic!("command {id:?} has no spec"))
+}
+
+/// The registry command whose `CommandId` name is `name`: how the files in
+/// `~/.orbit-pi` spell a command.
+pub(crate) fn command_named(name: &str) -> Option<CommandId> {
+    COMMANDS
+        .iter()
+        .map(|spec| spec.id)
+        .find(|id| format!("{id:?}") == name)
+}
+
+/// Every key that runs the command now, defaults first.
+pub fn chords(id: CommandId) -> Vec<String> {
+    let mut chords = Vec::new();
+    for row in &active().rows {
+        if row.id == id && !chords.contains(&row.chord) {
+            chords.push(row.chord.clone());
+        }
+    }
+    chords
+}
+
+/// Whether the command's keys differ from its defaults.
+pub fn is_changed(id: CommandId) -> bool {
+    let active = active();
+    let now = active.rows.iter().filter(|row| row.id == id);
+    let default = BINDINGS.iter().filter(|binding| binding.id == id);
+    !now.map(|row| (row.chord.as_str(), row.context))
+        .eq(default.map(|binding| (binding.chord, binding.context)))
+}
+
+/// The one key to name where there is room for one.
+pub fn primary_chord(id: CommandId) -> Option<String> {
+    let chords = chords(id);
+    let advertised = spec(id).chord;
+    chords
+        .iter()
+        .find(|chord| Some(chord.as_str()) == advertised)
+        .or(chords.first())
+        .cloned()
 }
 
 /// The registry title for a command. `alternate` picks the toggle's other
@@ -1283,24 +1511,38 @@ pub fn tooltip(id: CommandId, alternate: bool) -> String {
     }
 }
 
-/// The typed gpui binding for one row, or `None` for palette-only commands.
-fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
+/// The typed gpui binding for one row.
+fn action_binding(cx: &gpui::App, row: &Row) -> KeyBinding {
     use crate::key_binding;
     use crate::{
-        AbortRun, CheckForUpdates, CloseTerminalTab, CopyLastResponse, FocusSessionSearch,
+        AbortRun, CheckForUpdates, CloseTerminalTab, CopyLastResponse, CycleModel, CycleThinking,
+        FocusSessionSearch,
         OpenSelectionMenu,
         FocusSessions, GitTabChanges, GitTabGraph, GitTabHistory, GitTabIssues, GitTabPulls,
         GitTabStashes, NewSession, NewTerminalTab, NextSession, NextTerminalTab, NextTurn, OpenGit,
         OpenSessionSlot, OpenSettings, OpenShortcutHelp, PrevSession, PrevTerminalTab, PrevTurn,
-        Quit, RefreshSessions, ReviewChanges, ReviewClose, ReviewCollapseAll, ReviewExpandAll,
-        ReviewFileNext, ReviewFilePrev, ReviewHunkNext, ReviewHunkPrev, ReviewTreeNext,
+        Quit, RefreshSessions, ReviewChanges, ReviewClose, ReviewCollapseAll, ReviewComment, ReviewExpandAll,
+        ReviewExtendNext, ReviewExtendPrev, ReviewFileNext, ReviewFilePrev, ReviewHunkNext,
+        ReviewHunkPrev, ReviewThreadNext, ReviewThreadPrev, ReviewTreeNext,
         ReviewTreePrev, ReviewTreeToggle, ToggleCommandPalette, ToggleModelMenu,
         ToggleProjectPanel, ToggleSearch, ToggleSidebar, ToggleTerminal, ToggleThinkingMenu,
         ToggleUsage,
     };
-    let chord = binding.chord;
-    let context = binding.context;
-    Some(match binding.id {
+    let chord = row.chord.as_str();
+    let modifiers = |name: &str| shortcuts::parts(chord).contains(&name);
+    let context = match row.context {
+        // On macOS ⌃ keys are the shell's: one the person added stays out of
+        // the terminal, so ⌃C still interrupts.
+        None if row.added
+            && cfg!(target_os = "macos")
+            && modifiers("ctrl")
+            && !modifiers("secondary") =>
+        {
+            Some("!Terminal && !CustomUi")
+        }
+        context => context,
+    };
+    match row.id {
         CommandId::Quit => key_binding(cx, chord, Quit, context),
         CommandId::AbortRun => key_binding(cx, chord, AbortRun, context),
         CommandId::NewSession => key_binding(cx, chord, NewSession, context),
@@ -1321,6 +1563,8 @@ fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
         CommandId::ToggleUsage => key_binding(cx, chord, ToggleUsage, context),
         CommandId::ChooseModel => key_binding(cx, chord, ToggleModelMenu, context),
         CommandId::ChooseThinking => key_binding(cx, chord, ToggleThinkingMenu, context),
+        CommandId::CycleModel => key_binding(cx, chord, CycleModel, context),
+        CommandId::CycleThinking => key_binding(cx, chord, CycleThinking, context),
         CommandId::ReviewChanges => key_binding(cx, chord, ReviewChanges, context),
         CommandId::OpenGit => key_binding(cx, chord, OpenGit, context),
         CommandId::OpenShortcutHelp => key_binding(cx, chord, OpenShortcutHelp, context),
@@ -1355,14 +1599,23 @@ fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
         CommandId::ReviewHunkPrev => key_binding(cx, chord, ReviewHunkPrev, context),
         CommandId::ReviewExpandAll => key_binding(cx, chord, ReviewExpandAll, context),
         CommandId::ReviewCollapseAll => key_binding(cx, chord, ReviewCollapseAll, context),
+        CommandId::ReviewComment => key_binding(cx, chord, ReviewComment, context),
+        CommandId::ReviewExtendNext => key_binding(cx, chord, ReviewExtendNext, context),
+        CommandId::ReviewExtendPrev => key_binding(cx, chord, ReviewExtendPrev, context),
+        CommandId::ReviewThreadNext => key_binding(cx, chord, ReviewThreadNext, context),
+        CommandId::ReviewThreadPrev => key_binding(cx, chord, ReviewThreadPrev, context),
         CommandId::ReviewClose => key_binding(cx, chord, ReviewClose, context),
-        // Palette-only commands have no keymap row.
+        // Palette-only commands share one action.
         CommandId::OpenRemoteTerminal
         | CommandId::RenameSession
         | CommandId::NewProject
         | CommandId::PinSession
         | CommandId::CloneSession
         | CommandId::RewindConversation
+        | CommandId::OpenSessionTree
+        | CommandId::OpenParentSession
+        | CommandId::NewLinkedTask
+        | CommandId::ExportSessionHtml
         | CommandId::ExportVisibleTranscript
         | CommandId::ExportVisibleTranscriptPdf
         | CommandId::ExportLastResponsePdf
@@ -1371,6 +1624,7 @@ fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
         | CommandId::FocusComposer
         | CommandId::ChooseAccess
         | CommandId::ChooseWorkflowMode
+        | CommandId::ToggleFastMode
         | CommandId::TrustWorkspace
         | CommandId::CycleAttention
         | CommandId::ToggleSidePanel
@@ -1380,13 +1634,16 @@ fn action_binding(cx: &gpui::App, binding: &Binding) -> Option<KeyBinding> {
         | CommandId::RefreshMcpServers
         | CommandId::ReconnectMcpServers
         | CommandId::OpenAbout
-        | CommandId::ManageSubagents => return None,
-    })
+        | CommandId::ManageSubagents => {
+            key_binding(cx, chord, crate::RunAppCommand { id: row.id }, context)
+        }
+    }
 }
 
-/// The keymap rows for every command in [`BINDINGS`].
+/// A gpui binding for every key in force: [`BINDINGS`] with the person's
+/// changes.
 pub fn key_bindings(cx: &gpui::App) -> Vec<KeyBinding> {
-    BINDINGS.iter().filter_map(|row| action_binding(cx, row)).collect()
+    active().rows.iter().map(|row| action_binding(cx, row)).collect()
 }
 
 #[cfg(test)]
@@ -1406,6 +1663,7 @@ mod tests {
             CommandId::ChooseThinking,
             CommandId::ChooseWorkflowMode,
             CommandId::ChooseAccess,
+            CommandId::ToggleFastMode,
         ] {
             let spec = spec(id);
             assert!(
@@ -1498,17 +1756,18 @@ mod tests {
     }
 
     #[gpui::test]
-    fn every_binding_builds_a_typed_binding(cx: &mut gpui::TestAppContext) {
+    fn every_default_with_its_own_action_binds_it(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
-            for binding in BINDINGS {
+            let bindings = key_bindings(cx);
+            assert_eq!(bindings.len(), BINDINGS.len());
+            for (built, row) in bindings.iter().zip(BINDINGS) {
                 assert!(
-                    action_binding(cx, binding).is_some(),
-                    "{:?} ({}) has a keymap row but no action",
-                    binding.id,
-                    binding.chord
+                    !built.action().as_any().is::<crate::RunAppCommand>(),
+                    "{:?} ({}) has a default key but no action of its own",
+                    row.id,
+                    row.chord
                 );
             }
-            assert_eq!(key_bindings(cx).len(), BINDINGS.len());
         });
     }
 
@@ -1557,45 +1816,6 @@ mod tests {
         );
     }
 
-    /// Phase 6's done-gate, read against what the registry actually ships.
-    ///
-    /// The gate is "every action reachable from a menu or a shortcut is also
-    /// reachable from the palette". Two kinds of command cannot honestly be a
-    /// palette row, and both are marked `help_only` (in the Shortcuts
-    /// reference, never in the list):
-    ///
-    /// * **Context-local commands** — the review tree's ↑/↓, the Git tab
-    ///   chords. A global row would offer an action that does nothing until a
-    ///   specific pane has focus.
-    /// * **The palette itself** — `⌘P`/`⌘K` cannot open the palette from inside
-    ///   the palette.
-    ///
-    /// `OpenSessionSlot` is the third shape: one command whose chord carries
-    /// the slot (⌘1–⌘9), so a row would have to pick a slot for the user.
-    ///
-    /// Everything else chorded must be listed. Chordless palette rows are
-    /// fine — that is a chip's only keyboard route.
-    #[test]
-    fn every_chorded_command_has_a_route() {
-        for spec in COMMANDS {
-            if spec.chord.is_some() || spec.alt_chord.is_some() {
-                assert!(
-                    spec.palette || spec.help,
-                    "{:?} has a chord but neither a palette row nor a help entry",
-                    spec.id
-                );
-            }
-        }
-        for binding in BINDINGS {
-            let spec = spec(binding.id);
-            assert!(
-                spec.palette || spec.help,
-                "{:?} is bound but has no route",
-                binding.id
-            );
-        }
-    }
-
     #[test]
     fn command_ids_are_unique() {
         let mut seen: HashSet<CommandId> = HashSet::new();
@@ -1631,8 +1851,53 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_help_has_a_row_for_every_help_command_with_a_chord() {
-        for spec in COMMANDS.iter().filter(|spec| spec.help) {
+    fn an_unchanged_command_advertises_what_it_did_before() {
+        for spec in COMMANDS {
+            if spec.id == CommandId::OpenSessionSlot {
+                continue;
+            }
+            let before: Vec<_> = spec
+                .chord
+                .into_iter()
+                .chain(spec.alt_chord)
+                .map(shortcuts::label)
+                .collect();
+            assert_eq!(spec.shortcuts(), before, "{:?}", spec.id);
+        }
+    }
+
+    #[gpui::test]
+    fn a_changed_command_advertises_its_keys_in_force(cx: &mut gpui::TestAppContext) {
+        use crate::keybindings::{apply, Change, Changes};
+        let change = |add: &[&str], remove: &[&str]| Change {
+            add: add.iter().map(|chord| chord.to_string()).collect(),
+            remove: remove.iter().map(|chord| chord.to_string()).collect(),
+        };
+        cx.update(|cx| {
+            apply(
+                Changes::from([
+                    (CommandId::ToggleTerminal, change(&["f6"], &["secondary-j"])),
+                    (CommandId::ToggleSidebar, change(&[], &["secondary-b"])),
+                ]),
+                cx,
+            );
+            assert_eq!(primary_chord(CommandId::ToggleTerminal).as_deref(), Some("f6"));
+            assert_eq!(
+                tooltip(CommandId::ToggleTerminal, false),
+                format!("{} (F6)", title(CommandId::ToggleTerminal, false))
+            );
+            // With no key left, the hint names none.
+            assert_eq!(primary_chord(CommandId::ToggleSidebar), None);
+            assert_eq!(
+                tooltip(CommandId::ToggleSidebar, false),
+                title(CommandId::ToggleSidebar, false)
+            );
+        });
+    }
+
+    #[test]
+    fn every_command_with_a_chord_has_a_label() {
+        for spec in COMMANDS {
             if spec.chord.is_some() {
                 // The chip is derived from the same chord the keymap uses, so
                 // help can never drift from the binding.

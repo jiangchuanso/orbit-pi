@@ -22,6 +22,19 @@ the Markdown you open (below):
   was opened and by whom), to mark the sidebar's Git button when any are new
   since you last looked. Without `gh`, a sign-in or a GitHub remote nothing is
   asked. Turn it off in Settings → Privacy → GitHub.
+* **The branch's pull request** — while session details is open, Orbit asks
+  GitHub through your signed-in `gh` about the current branch's pull request,
+  at most once a minute. With the GitHub check above turned off, it asks only
+  when you open the panel or press Retry.
+* **Auto-fix** — after you push a branch, Orbit asks GitHub through your
+  signed-in `gh` whether it has an open pull request, up to ten times, a minute
+  apart, to offer Auto-fix. Turn that off in Settings → Privacy → GitHub; it is
+  also off with the check for new issues and pull requests. For each pull
+  request you turn Auto-fix on for, Orbit then asks for its checks, reviews and
+  merge state every 1 to 5 minutes while the app is open, whether a commenter
+  can push to the repository, and the logs of failed checks. Those logs and
+  comments go into the chat, and so to your model provider. Which pull requests
+  you turned on or declined is kept in `~/.orbit-pi/auto-fix.json`.
 * **Starring Orbit** — the first time Settings → About opens in a launch, Orbit
   asks GitHub through your signed-in `gh` whether you have starred its
   repository; it stars or unstars only when you click the button.
@@ -68,6 +81,12 @@ provider calls above:
   last enabled host covering that folder clears the mapping;
 * explicit workspace project-trust decisions (`project-trust.json`), including
   canonical local folders and remote account+directory identities;
+* while the sandbox is on, the names of sites its commands connect to pass
+  through a small proxy on this Mac, which asks you about new ones. It keeps no
+  record and sends nothing to Orbit;
+* the sites and folders you always allow sandboxed commands to reach
+  (`sandbox-allow.json`, readable only by you), until you remove them in
+  Settings → Permissions;
 * theme, appearance, and interface preferences, including your favorite
   and recently used models;
 * window, terminal, and layout state;

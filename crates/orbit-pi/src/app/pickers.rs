@@ -211,7 +211,7 @@ impl OrbitApp {
         // slot — not the session being left's. Parked before anything clears
         // `current_session_path`, so the draft keeps its own session's key.
         self.swap_to_new_task_draft(cx);
-        if self.is_running() {
+        if self.is_running() || self.shell.is_running() {
             // Blocking native requests stay pending with the parked session.
             self.cancel_custom_surfaces(cx);
             self.park_active_session();
@@ -248,18 +248,18 @@ impl OrbitApp {
             }
         };
         self.current_session_path = None;
-        self.added = 0;
-        self.removed = 0;
         self.context = None;
         self.session_usage = None;
         self.reset_turns(cx);
         self.reset_queue();
         if let Some(run) = reattach {
             self.default_model_armed = false;
+            self.swap_to_session_draft(run.path.as_deref(), cx);
             self.current_session_path = run.path.clone();
             self.session_id = None;
+            // This run has modes of its own already.
+            self.forget_session_modes();
             self.supervised_run = Some(run);
-            self.composer_is_new_task = false;
             self.composer_focus_pending = true;
             self.reconnect_remote(cx);
             return;
@@ -327,6 +327,7 @@ impl OrbitApp {
             return;
         }
         self.refresh_catalogs();
+        crate::last_thinking::refresh();
         self.send(CommandBody::GetState, "get_state");
         // Mutually exclusive with the composer's add menu and the new-task
         // page's workspace picker.
@@ -382,6 +383,10 @@ impl OrbitApp {
             },
         ) as Box<dyn Fn(Option<&str>, &mut Window, &mut App)>;
 
+        let thinking_defaults = match kind {
+            PickerKind::Thinking => self.thinking_defaults(),
+            PickerKind::Model => Default::default(),
+        };
         let selector = cx.new(|cx| {
             ModelSelector::new(
                 kind,
@@ -398,6 +403,8 @@ impl OrbitApp {
                 cx,
             )
             .with_trigger_top(self.chip_top.clone())
+            .with_default_model(self.resolve_default_model())
+            .with_thinking_defaults(thinking_defaults)
         });
         // Focus the popup's filter input so typing filters immediately.
         window.focus(&selector.read(cx).focus_handle(cx), cx);
@@ -446,7 +453,6 @@ impl OrbitApp {
         let sidebar_hidden = !super::view::sidebar_shows(
             self.active_sidebar_visible(),
             self.settings_open,
-            window.viewport_size().width,
         );
         let target = opener
             .filter(|opener| !(sidebar_hidden && self.sidebar_focus.contains(opener, window)));
@@ -488,38 +494,7 @@ impl OrbitApp {
         self.session_menu = None;
         self.workspace_menu = None;
 
-        // Model and thinking choices are fixed for the duration of a turn, so
-        // the palette hides those two commands while a run is in flight.
-        let running = self.is_running();
-        let snapshot = PaletteSnapshot {
-            recent_commands: self.palette_recents.commands().to_vec(),
-            sessions: self.sidebar_sessions(),
-            active_path: self.current_session_path.clone(),
-            active_pinned: self
-                .current_session_path
-                .as_ref()
-                .is_some_and(|path| crate::pins::contains(path)),
-            busy: running,
-            session_id: self.session_id.clone(),
-            sidebar_visible: self.active_sidebar_visible(),
-            side_panel_visible: self.sidepane.read(cx).is_open(),
-            terminal_visible: self.terminal_panel.read(cx).is_open(),
-            terminal_tabs: self.terminal_panel.read(cx).tab_count(),
-            remote_session: self.remote.is_some(),
-            project_panel_visible: self.project_panel.read(cx).is_open(),
-            can_choose_model: !self.available_models.is_empty() && !running,
-            can_choose_thinking: self.can_choose_thinking() && !running,
-            mcp_servers: self
-                .mcp
-                .servers()
-                .iter()
-                .map(|server| command_palette::PaletteMcpServer {
-                    name: server.name.clone(),
-                    enabled: server.def.enabled,
-                })
-                .collect(),
-        };
-
+        let snapshot = self.palette_snapshot(cx);
         let this = cx.weak_entity();
         let on_open = Box::new(
             move |session: SessionInfo, _window: &mut Window, cx: &mut App| {
@@ -562,6 +537,62 @@ impl OrbitApp {
             .capture(&palette_focus, window, cx);
         window.focus(&palette_focus, cx);
         self.command_palette = Some(palette);
+        cx.notify();
+    }
+
+    /// What the palette, and a key on a palette-only command, may offer now.
+    fn palette_snapshot(&self, cx: &App) -> PaletteSnapshot {
+        // Model and thinking choices are fixed for the duration of a turn, so
+        // the palette hides those two commands while a run is in flight.
+        let running = self.is_running();
+        PaletteSnapshot {
+            recent_commands: self.palette_recents.commands().to_vec(),
+            sessions: self.sidebar_sessions(),
+            active_path: self.current_session_path.clone(),
+            active_pinned: self
+                .current_session_path
+                .as_ref()
+                .is_some_and(|path| crate::pins::contains(path)),
+            busy: running || self.shell.is_running(),
+            can_open_tree: self.can_open_tree() && !running,
+            has_local_session: self.has_local_session(),
+            session_id: self.session_id.clone(),
+            sidebar_visible: self.active_sidebar_visible(),
+            side_panel_visible: self.sidepane.read(cx).is_open(),
+            terminal_visible: self.terminal_panel.read(cx).is_open(),
+            terminal_tabs: self.terminal_panel.read(cx).tab_count(),
+            remote_session: self.remote.is_some(),
+            project_panel_visible: self.project_panel.read(cx).is_open(),
+            can_choose_model: !self.available_models.is_empty() && !running,
+            can_choose_thinking: self.can_choose_thinking() && !running,
+            fast_mode: self.fast_rate().map(|_| self.fast_mode),
+            mcp_servers: self
+                .mcp
+                .servers()
+                .iter()
+                .map(|server| command_palette::PaletteMcpServer {
+                    name: server.name.clone(),
+                    enabled: server.def.enabled,
+                })
+                .collect(),
+        }
+    }
+
+    /// A key the person gave a palette-only command: it runs what the palette
+    /// would, and only when the palette would list it.
+    pub(super) fn on_run_app_command(
+        &mut self,
+        action: &crate::RunAppCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !command_palette::command_enabled(action.id, &self.palette_snapshot(cx)) {
+            return;
+        }
+        if self.command_palette.take().is_some() {
+            self.restore_palette_focus(window, cx);
+        }
+        self.run_command(action.id, window, cx);
         cx.notify();
     }
 
@@ -639,6 +670,14 @@ impl OrbitApp {
             }
             CommandId::CloneSession => self.clone_session(cx),
             CommandId::RewindConversation => self.open_rewind_picker(window, cx),
+            CommandId::OpenSessionTree => self.open_session_tree(window, cx),
+            CommandId::OpenParentSession => self.open_parent_session(cx),
+            CommandId::NewLinkedTask => self.new_linked_task(window, cx),
+            CommandId::ExportSessionHtml => self.export_session_html(cx),
+            CommandId::CycleModel => self.on_cycle_model(&crate::CycleModel, window, cx),
+            CommandId::CycleThinking => {
+                self.on_cycle_thinking(&crate::CycleThinking, window, cx)
+            }
             CommandId::ExportVisibleTranscript => self.export_markdown(false, cx),
             CommandId::ExportVisibleTranscriptPdf => self.export_visible_pdf(cx),
             CommandId::ExportLastResponsePdf => self.export_last_response_pdf(cx),
@@ -659,6 +698,7 @@ impl OrbitApp {
             // Same shape: the scope chip is the pointer path, the palette the
             // keyboard one.
             CommandId::ChooseWorkflowMode => self.toggle_workflow_menu(window, cx),
+            CommandId::ToggleFastMode => self.toggle_fast_mode(cx),
             CommandId::TrustWorkspace => self.open_project_trust_prompt(cx),
             CommandId::AbortRun => self.on_abort(&crate::AbortRun, window, cx),
             CommandId::ToggleCommandPalette => {
@@ -677,6 +717,7 @@ impl OrbitApp {
             CommandId::ReviewChanges => {
                 self.open_review(cx);
             }
+            CommandId::ReviewComment => self.comment_on_changes(window, cx),
             CommandId::OpenGit => {
                 self.command_palette = None;
                 self.open_git(cx);
@@ -775,6 +816,10 @@ impl OrbitApp {
             | CommandId::ReviewHunkPrev
             | CommandId::ReviewExpandAll
             | CommandId::ReviewCollapseAll
+            | CommandId::ReviewExtendNext
+            | CommandId::ReviewExtendPrev
+            | CommandId::ReviewThreadNext
+            | CommandId::ReviewThreadPrev
             | CommandId::ReviewClose => {}
         }
     }
@@ -974,17 +1019,17 @@ impl OrbitApp {
         .detach();
     }
 
-    /// Popover anchored below the new-task page's folder row.
-    ///
-    /// Below, because that is where the row's own edge points: a folder list is
-    /// the select under its button, and `snap_to_window` keeps it on screen when
-    /// the row sits low. It covers the composer while it is open — the field is
-    /// inert while a folder is being chosen, and the card returns the space on
-    /// dismissal — rather than opening upward into the titlebar, where it would
-    /// have to be shrunk to fit at the window's minimum height.
-    pub(super) fn workspace_picker_popup(&self, theme: &crate::theme::Theme) -> Option<AnyElement> {
+    /// The project picker hanging off its chip on the context row, start-aligned
+    /// with it. It clears the row's own inset, so it never sits on the composer's
+    /// edge.
+    pub(super) fn workspace_picker_popup(
+        &self,
+        below: bool,
+        theme: &crate::theme::Theme,
+    ) -> Option<AnyElement> {
+        let place = if below { dropdown_below } else { dropdown_above };
         self.workspace_picker.clone().map(|picker| {
-            dropdown_below(
+            place(
                 DropdownAlign::Start,
                 popover::MENU_OFFSET + DynamicSpacing::Base08.px(theme),
                 picker,
@@ -1011,15 +1056,15 @@ impl OrbitApp {
         })
     }
 
-    /// Popover anchored below the new-task header's branch chip, with its
-    /// right edge aligned to the chip and snapped inside the window.
+    /// Popover anchored below the new-task page's branch chip, start-aligned
+    /// with it and snapped inside the window.
     pub(super) fn branch_picker_popup_below(
         &self,
         theme: &crate::theme::Theme,
     ) -> Option<AnyElement> {
         self.branch_picker.clone().map(|picker| {
             dropdown_below(
-                DropdownAlign::End,
+                DropdownAlign::Start,
                 popover::MENU_OFFSET,
                 picker,
                 "anchored_popover-in-8",
@@ -1049,8 +1094,10 @@ impl OrbitApp {
             let model_id = self.model_id.clone();
             let provider = self.model_provider.clone();
             let level = self.thinking_label.clone();
+            let default_model = self.resolve_default_model();
             selector.update(cx, |selector, cx| {
-                selector.set_catalog(models, levels, model, model_id, provider, level, cx)
+                selector.set_catalog(models, levels, model, model_id, provider, level, cx);
+                selector.set_default_model(default_model, cx);
             });
         }
     }

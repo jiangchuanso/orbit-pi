@@ -783,6 +783,7 @@ impl OrbitApp {
                     .gap(DynamicSpacing::Base08.px(&theme))
                     .child(switch(
                         format!("remote-host-enabled-{name}"),
+                        name.to_string(),
                         host.enabled,
                         &theme,
                         {
@@ -821,7 +822,7 @@ impl OrbitApp {
                             .truncate()
                             .font_family(theme::code_font_family())
                             .text_color(theme.text_secondary)
-                            .tip(host.dir.clone())
+                            .text_tip(host.dir.clone())
                             .child(host.dir.clone()),
                     ),
             );
@@ -1022,7 +1023,7 @@ impl OrbitApp {
                                             .font_family(theme::code_font_family())
                                             .text_size(TextSize::XSmall.px(&theme))
                                             .text_color(theme.text_muted)
-                                            .tip(session.clone())
+                                            .text_tip(session.clone())
                                             .child(session),
                                     ),
                             )
@@ -1032,7 +1033,7 @@ impl OrbitApp {
                                     .truncate()
                                     .text_size(TextSize::XSmall.px(&theme))
                                     .text_color(theme.text_muted)
-                                    .tip(workspace.clone())
+                                    .text_tip(workspace.clone())
                                     .child(workspace),
                             ),
                     )
@@ -1090,11 +1091,9 @@ impl OrbitApp {
                     .flex_col()
                     .gap(input::gap(&theme))
                     .child(
-                        input_label(label, &theme)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary),
+                        input_label(label, &theme),
                     )
-                    .child(TextField::new(input, theme.background).render(&theme))
+                    .child(TextField::new(input).render(&theme))
                     .children(hint.map(|hint| {
                         div()
                             .text_size(TextSize::Small.px(&theme))
@@ -1129,7 +1128,7 @@ impl OrbitApp {
                 );
             for (ix, alias) in suggestions.into_iter().enumerate() {
                 let this = this.clone();
-                chips = chips.child(ChipButton::new(format!("remote-host-alias-{ix}"), ChipStyle::Outlined { inset: false })
+                chips = chips.child(ChipButton::new(format!("remote-host-alias-{ix}"), ChipStyle::Select)
                             .size(ButtonSize::Default)
                             .label(alias.clone())
                             .mono()
@@ -1272,7 +1271,7 @@ impl OrbitApp {
             .child(cancel)
             .child(save);
 
-        let card = modal_card(&theme)
+        let card = modal_card(&theme, title.clone())
             .debug_selector(|| "remote-host-editor".to_string())
             .modal_width(px(560.))
             .max_h(relative(1.))
@@ -1292,7 +1291,7 @@ impl OrbitApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(modal::section_padding_x(&theme, false))
+                    .px(modal::section_padding_x(&theme))
                     .py(DynamicSpacing::Base16.px(&theme))
                     .child(body),
             )

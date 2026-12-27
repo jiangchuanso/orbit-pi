@@ -13,7 +13,8 @@ use super::ssh_auth_ui::AuthThen;
 use super::*;
 use crate::remote_hosts::{self, RemoteHost};
 use crate::remote_machine::{self, RemoteInventory};
-use crate::theme::tokens::{ButtonSize, DynamicSpacing, TextSize};
+use crate::theme::tokens::{ButtonSize, DynamicSpacing, IconSize, TextSize};
+use crate::ui::prelude::icon;
 use crate::ui::chip::{ChipButton, ChipStyle};
 
 #[derive(Debug, Clone)]
@@ -66,6 +67,9 @@ impl OrbitApp {
     }
 
     pub(super) fn toggle_settings_machine_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu_dismissed_at.swallows() {
+            return;
+        }
         self.settings_machine_menu = !self.settings_machine_menu;
         cx.notify();
     }
@@ -180,22 +184,14 @@ impl OrbitApp {
                     .flex()
                     .items_center()
                     .gap(DynamicSpacing::Base08.px(&theme))
-                    .child(
-                        div()
-                            .text_size(TextSize::Default.px(&theme))
-                            .text_color(theme.text_secondary)
-                            .child(tr!("remote_machine.machine_label")),
-                    )
-                    .child(
-                        div()
-                            .px(DynamicSpacing::Base08.px(&theme))
-                            .py(DynamicSpacing::Base04.px(&theme))
-                            .rounded(crate::theme::tokens::Radius::Small.px(&theme))
-                            .bg(theme.surface_elevated)
-                            .text_size(TextSize::Small.px(&theme))
-                            .text_color(theme.text_primary)
-                            .child(tr!("providers_remote.this_mac")),
-                    )
+                    .text_size(TextSize::Default.px(&theme))
+                    .text_color(theme.text_secondary)
+                    .child(icon(
+                        "icons/monitor.svg",
+                        IconSize::XSmall.px(&theme),
+                        theme.text_muted,
+                    ))
+                    .child(tr!("providers_remote.this_mac"))
                     .into_any_element(),
             );
         }
@@ -214,7 +210,7 @@ impl OrbitApp {
         let button = div()
             .relative()
             .child(
-                ChipButton::new("settings-machine", ChipStyle::Outlined { inset: false })
+                ChipButton::new("settings-machine", ChipStyle::Select)
                     .size(ButtonSize::Large)
                     .selector("settings-machine")
                     .icon(glyph)
@@ -232,6 +228,8 @@ impl OrbitApp {
                     theme,
                     this.clone(),
                     "settings-machine",
+                    // The selector ends the page's header row.
+                    crate::ui::popover::DropdownAlign::End,
                     std::rc::Rc::new(|app, pick, cx| app.select_settings_machine(pick, cx)),
                 )
             }));

@@ -6,10 +6,12 @@ use crate::quota::{canonical_provider, is_five_hour_window, note_should_render, 
 use crate::theme::tokens::{
     panel, popover, ButtonSize, DynamicSpacing, IconSize, Motion, Radius, StyledExt, TextSize,
 };
+use crate::theme::Tone;
+use crate::ui::resize::{resize_handle, ResizeAxis, ResizeLook};
 use crate::ui::button::IconButton;
 use crate::ui::button::{Button, ButtonVariant};
-use crate::ui::button::{ButtonGroup, SegmentFill};
-use crate::ui::feedback::{progress_bar, ProgressSize, ProgressTrack};
+use crate::ui::button::{ButtonGroup};
+use crate::ui::feedback::{progress_bar, ProgressSize};
 use crate::ui::popover::PopoverExt;
 use crate::ui::popover::{dropdown_below_on, DropdownAlign};
 use crate::ui::prelude::*;
@@ -77,17 +79,28 @@ const QUOTA_POPOVER_MAX_H: f32 = 460.;
 /// height cap subtracts this row, so it has to be one number the header and the
 /// cap both read.
 const QUOTA_HEADER_PAD_Y: f32 = 10.;
-/// The session-details dock's width: a flat pane flush with the chat column
-/// and the window's right edge, like the Explorer.
-pub(super) const SESSION_DETAILS_W: f32 = 332.;
+/// The session-details dock's width until the reader drags it: it grows with
+/// the UI font, so a line holds as much at any size.
+pub(super) const SESSION_DETAILS_W: f32 = 360.;
+/// How narrow and how wide a drag can make it.
+pub(crate) const SESSION_DETAILS_MIN_W: f32 = 280.;
+pub(crate) const SESSION_DETAILS_MAX_W: f32 = 720.;
+/// Every line in the panel, headings and identifiers too: the size of the
+/// chat's messages beside it. Weight and ink tell a heading from a value.
+pub(super) const SESSION_DETAILS_TEXT: TextSize = TextSize::Reading;
 /// The details card's header row, matching the Explorer's header height.
 pub(super) const SESSION_DETAILS_HEADER_H: f32 = 40.;
 /// One inspector row in the details panel (a minimum: rows grow with the UI
 /// font instead of clipping).
-const SESSION_DETAILS_ROW_H: f32 = 28.;
+pub(super) const SESSION_DETAILS_ROW_H: f32 = 32.;
 /// A figure row in the Activity and Usage groups: denser than an inspector
 /// row, since it carries one line of text and no glyph.
-const SESSION_DETAILS_STAT_H: f32 = 24.;
+const SESSION_DETAILS_STAT_H: f32 = 28.;
+
+/// Attached images as the request carries them, in base64.
+fn attached_bytes(attachments: &[Attachment]) -> usize {
+    attachments.iter().map(|image| image.data.len()).sum()
+}
 
 impl OrbitApp {
     /// True while a run is in flight: the busy flag, a streaming transcript, or
@@ -113,10 +126,10 @@ impl OrbitApp {
     /// sending the command into a stdin nobody reads (issue #30).
     pub(super) fn can_reuse_session(&self) -> bool {
         !self.is_running()
+            && !self.shell.is_running()
             && !self.account_clone_pending
             && self.runtime_is_live()
             && self.remote.is_none()
-            && self.provider_accounts.uses_defaults()
     }
 
     pub(super) fn submit(&mut self, text: String, cx: &mut Context<Self>) {
@@ -156,7 +169,7 @@ impl OrbitApp {
             return;
         }
         let text = self.input.read(cx).text();
-        self.submit_as(text, mode, cx);
+        self.submit_typed(text, mode, cx);
     }
 
     /// Fold collapsed pastes back into the prompt text. The typed text leads;
@@ -238,6 +251,39 @@ impl OrbitApp {
         }
     }
 
+    /// Say, before the send, that this session's images outgrow what the
+    /// provider accepts: pi can only report the rejection afterwards, and
+    /// retrying never fixes it. Once per session, until it fits again.
+    fn warn_oversized_request(&mut self, attachments: &[Attachment]) {
+        let key = (self.model_provider.clone(), self.model_id.clone());
+        let Some(&cap) = self.request_caps.get(&key) else {
+            return;
+        };
+        // Queued messages are not in the transcript yet, but this one follows
+        // them.
+        let bytes = attached_bytes(attachments)
+            + self.queue_images.queued_bytes()
+            + self.transcript.history_image_bytes();
+        if bytes <= cap {
+            self.oversize_warned = None;
+            return;
+        }
+        let session = Some(self.current_session_path.clone());
+        if self.oversize_warned == session {
+            return;
+        }
+        self.oversize_warned = session;
+        self.push_toast(
+            crate::toast::ToastKind::Warning,
+            tr!("composer.oversized_title"),
+            Some(tr!(
+                "composer.oversized_body",
+                size = crate::attachments::human_bytes(bytes),
+                cap = crate::attachments::human_bytes(cap)
+            )),
+        );
+    }
+
     pub(super) fn submit_as(&mut self, text: String, mode: SendMode, cx: &mut Context<Self>) {
         // Keep the entire draft intact until pi confirms the new session.
         if self.new_task_pending() {
@@ -250,6 +296,14 @@ impl OrbitApp {
         if self.rewind_transition_pending(cx) {
             return;
         }
+        // Leaving a session, a dropped queue and a recalled prompt can all hold
+        // comments past a limit, or replies to threads that are not here. Nothing
+        // is sent without them.
+        if self.refuse_comments(&text, cx) {
+            return;
+        }
+        // A comment still open in Review goes along.
+        self.keep_open_comment(cx);
         // A manual send supersedes a regenerate still waiting for its branch
         // reload; otherwise the queued prompt would follow this one.
         self.pending_regenerate = None;
@@ -258,7 +312,10 @@ impl OrbitApp {
         self.drain_pasted_files(cx);
         self.drain_pasted_images(cx);
         self.drain_pasted_texts(cx);
-        let text = Self::fold_pasted_texts(text.trim(), &self.pasted_texts);
+        // A prompt recalled with ↑ brings its review blocks as text; they join
+        // the drafts at the front, or a quote would end up ahead of them.
+        let (recalled, text) = crate::review_comments::format::split(text.trim());
+        let text = Self::fold_pasted_texts(text, &self.pasted_texts);
         // Quotes lead the prompt, ahead of everything typed (issue #187).
         let annotations = std::mem::take(&mut self.annotations);
         let text = Self::fold_annotations(&text, &annotations, cx);
@@ -279,6 +336,9 @@ impl OrbitApp {
             self.current_workspace.as_deref()
         };
         let text = Self::fold_attached_files(&text, &files, fold_cwd);
+        // Review comments lead everything else. They are only read here and
+        // cleared once the message is written, so no refusal can lose them.
+        let text = self.fold_review_drafts(recalled, &text);
         if text.trim().is_empty() {
             // Nothing to send. A file on its own would have folded into its
             // mention above, so the tray was empty too — put it back anyway,
@@ -296,6 +356,7 @@ impl OrbitApp {
         // transcript when it is actually delivered; until then the queue bar
         // above the composer mirrors it.
         let running = self.is_running();
+        self.warn_oversized_request(&attachments);
         let (body, label) = mode.command(running, text.clone(), Self::prompt_images(&attachments));
         let Some(id) = self.send_tracked(body, label) else {
             // Keep the prompt and attachments so nothing is lost.
@@ -306,13 +367,20 @@ impl OrbitApp {
             cx.notify();
             return;
         };
+        self.review_drafts.clear();
+        self.track_review_message(&id, &text);
+        if !running {
+            self.review_log.apply_prompt(&text);
+        }
         // A sent task is now a session, even if pi has yet to report its file.
         self.composer_is_new_task = false;
         // Sent, so the prompt joins the ↑/↓ recall log.
         self.prompt_history.borrow_mut().record(&text);
         if running {
             if !attachments.is_empty() {
-                self.queue_images.in_flight.insert(id);
+                self.queue_images
+                    .in_flight
+                    .insert(id, attached_bytes(&attachments));
             }
             // Show it immediately; the next `queue_update` reconciles the list.
             match mode {
@@ -336,10 +404,25 @@ impl OrbitApp {
         {
             self.add_workspace(cwd, cx);
         }
+        let previews = attachments.iter().filter_map(|a| a.preview.clone()).collect();
+        self.prompt_sent(id, &text, previews, cx);
+        self.input.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    /// The prompt pi will answer as `id` is away: show its turn as running.
+    pub(super) fn prompt_sent(
+        &mut self,
+        id: String,
+        text: &str,
+        images: Vec<Arc<Image>>,
+        cx: &mut Context<Self>,
+    ) {
         let opened = self.begin_turn(cx);
         // The composer's own prompt is the only one whose `handled` answer may
         // tear down the working row (see `prompt_in_flight`).
         self.prompt_in_flight = Some(id.clone());
+        self.note_thinking_used();
         self.execution.prompt_id = Some(id);
         // The turn is in flight from here, not from pi's `agent_start`: the
         // composer flips to Stop, the heartbeat polls at 60 Hz, and every
@@ -364,13 +447,7 @@ impl OrbitApp {
         // Show the prompt immediately — pi does not echo it back in RPC mode.
         // The decoded previews ride along so the chat window shows what was
         // attached (pi echoes/snapshots carry image blocks for reloads).
-        let appended = self.transcript.append_user_message(
-            &text,
-            attachments
-                .iter()
-                .filter_map(|a| a.preview.clone())
-                .collect(),
-        );
+        let appended = self.transcript.append_user_message(text, images);
         // The same prompt after an aborted turn is deduped onto the existing
         // user row. Drop the turn we just opened so a reload does not invent
         // an extra number for a row that was never stored.
@@ -380,7 +457,6 @@ impl OrbitApp {
             self.turns.open = true;
             self.push_turn_records(cx);
         }
-        self.input.update(cx, |input, cx| input.clear(cx));
         cx.notify();
     }
 
@@ -424,6 +500,8 @@ impl OrbitApp {
         let turn = self.turns.open.then_some(self.turns.latest).flatten();
         self.turns.finish();
         self.push_turn_records(cx);
+        // The run may have pushed or opened a pull request.
+        self.refresh_details_pull(false, cx);
         // Last Turn already reloaded from the records just pushed. Git
         // sources still need a worktree refresh.
         self.sidepane
@@ -434,6 +512,10 @@ impl OrbitApp {
         // reuses the clock without a run behind it.
         if let Some(turn) = turn.filter(|_| self.session_id.is_some()) {
             self.spawn_turn_worktree_read(turn, true, cx);
+            // The run may have made files its answer names. They become links
+            // once the index has them.
+            self.mention_index_stale = true;
+            self.ensure_mention_index(false, cx);
         }
     }
 
@@ -561,6 +643,7 @@ impl OrbitApp {
         // Fork points belong to the previous session's entries, and a picker
         // left over it would fork whatever session replaced it.
         self.rewind_picker = None;
+        self.tree_fetch_id = None;
         self.rewind_fetching = false;
         self.rewind_fetch_id = None;
         self.rewind_preselect = None;
@@ -657,22 +740,22 @@ impl OrbitApp {
         self.queue = queue.clone();
         self.queue_replaced = true;
         for message in queue.steering {
-            self.send(
-                CommandBody::Steer {
-                    message,
-                    images: None,
-                },
-                "steer",
-            );
+            let body = CommandBody::Steer {
+                message: message.clone(),
+                images: None,
+            };
+            if let Some(id) = self.send_tracked(body, "steer") {
+                self.track_review_message(&id, &message);
+            }
         }
         for message in queue.follow_up {
-            self.send(
-                CommandBody::FollowUp {
-                    message,
-                    images: None,
-                },
-                "follow_up",
-            );
+            let body = CommandBody::FollowUp {
+                message: message.clone(),
+                images: None,
+            };
+            if let Some(id) = self.send_tracked(body, "follow_up") {
+                self.track_review_message(&id, &message);
+            }
         }
     }
 
@@ -776,6 +859,17 @@ impl OrbitApp {
         cx.notify();
     }
 
+    /// Drop one queued message, leaving the rest in order.
+    pub(super) fn remove_queued(&mut self, target: QueuedMessage, cx: &mut Context<Self>) {
+        if self.queue_images.blocks_rebuild() || self.queued_message(target).is_none() {
+            return;
+        }
+        let mut queue = self.queue.clone();
+        queue.lane_mut(target.lane).remove(target.index);
+        self.replace_queue(queue);
+        cx.notify();
+    }
+
     /// Re-point an open editor after pi reported a new queue: the message keeps
     /// its text, so find it again by text. Nothing found means pi delivered or
     /// dropped it — the field was editing a message that is no longer queued.
@@ -807,6 +901,7 @@ impl OrbitApp {
         self.new_task_spawn = None;
         self.new_task_request = None;
         self.account_clone_pending = false;
+        self.reset_review_log();
         // The remote supervisor, not the outgoing SSH bridge, owns this run.
         if self.supervised_run.is_some() {
             self.drop_client();
@@ -876,18 +971,18 @@ impl OrbitApp {
             computer_access,
             #[cfg(target_os = "macos")]
             computer_dock,
-            accounts: self.provider_accounts.selection(),
             transcript,
             busy,
             execution,
             interaction,
             retry_detail: self.retry_detail.take(),
-            added: self.added,
-            removed: self.removed,
             mcp_stamp: self.mcp_stamp,
             widgets,
             queue: self.queue.clone(),
             queue_images: std::mem::take(&mut self.queue_images),
+            shell: std::mem::take(&mut self.shell),
+            tree_moves: self.tree_moves,
+            review_sync: std::mem::take(&mut self.review_sync),
             parked_at: Instant::now(),
             turns: std::mem::take(&mut self.turns),
         };
@@ -1014,7 +1109,7 @@ impl OrbitApp {
         }
         let text = self.input.read(cx).text();
         let mode = theme::get(cx).ui.composer_send_mode.opposite();
-        self.submit_as(text, mode, cx);
+        self.submit_typed(text, mode, cx);
     }
 
     pub(super) fn on_send_click(
@@ -1030,7 +1125,7 @@ impl OrbitApp {
             return;
         }
         let text = self.input.read(cx).text();
-        self.submit(text, cx);
+        self.submit_typed(text, theme::get(cx).ui.composer_send_mode, cx);
     }
 
     pub(super) fn on_abort(
@@ -1052,6 +1147,9 @@ impl OrbitApp {
         if self.shrink_computer_view(cx) {
             return;
         }
+        if self.cancel_shortcut_change(cx) {
+            return;
+        }
         if self.session_name_editing {
             self.cancel_session_name_edit(cx);
             return;
@@ -1067,6 +1165,10 @@ impl OrbitApp {
         if self.command_palette.take().is_some() {
             window.focus(&self.input.read(cx).focus_handle(cx), cx);
             cx.notify();
+            return;
+        }
+        if self.close_sidebar_over(cx) {
+            window.focus(&self.input.read(cx).focus_handle(cx), cx);
             return;
         }
         if self.workspace_picker.take().is_some() {
@@ -1174,11 +1276,21 @@ impl OrbitApp {
                 .update(cx, |pane, cx| pane.close_source_menu(cx));
             return;
         }
+        // A dock floating over the conversation is on top of the run.
+        if self.dock_floats(cx) && self.right_dock_open(cx) {
+            self.close_right_dock(cx);
+            window.focus(&self.input.read(cx).focus_handle(cx), cx);
+            return;
+        }
         // An idle composer offering a suggestion has no run to stop: Escape
         // declines the offer. The suggestion never shows during a run.
         if self.input.read(cx).focus_handle(cx).is_focused(window)
             && self.dismiss_follow_up_suggestion(cx)
         {
+            return;
+        }
+        // A command the user started is the newest thing running.
+        if self.stop_shell(cx) {
             return;
         }
         // Interactive Esc: drop the pending queue first so its text can be
@@ -1277,10 +1389,14 @@ impl OrbitApp {
         // Nothing pi never acknowledged can still be delivered, so hand the
         // queued text back before the drop resets the queue: a stop must not eat
         // what the user typed while they waited.
-        if let Some(queued) = self.queue.restore_text() {
+        if !self.queue.is_empty() {
+            let queue = std::mem::take(&mut self.queue);
+            let queued = self.take_back_queue(&queue);
             let typed = self.input.read(cx).text();
             let restored = if typed.trim().is_empty() {
                 queued
+            } else if queued.is_empty() {
+                typed
             } else {
                 // Something was typed while the stop was waiting: keep both,
                 // the queued text first, because it was written first.
@@ -1351,7 +1467,7 @@ impl OrbitApp {
         if self.active_viewer().read(cx).is_open() {
             self.close_files(cx);
         }
-        self.sidepane.update(cx, |pane, cx| pane.close(cx));
+        self.close_review(cx);
         self.project_panel.update(cx, |panel, cx| panel.close(cx));
         self.terminal_panel.update(cx, |panel, cx| panel.close(cx));
         self.sync_terminal_active(cx);
@@ -1363,6 +1479,7 @@ impl OrbitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_sidebar_over(cx);
         if self.rewind_transition_pending(cx) {
             return;
         }
@@ -1411,6 +1528,7 @@ impl OrbitApp {
                 || !self.files.is_empty()
                 || !self.pasted_texts.is_empty()
                 || !self.annotations.is_empty()
+                || self.has_review_drafts(cx)
                 || !input.pasted_files.is_empty()
                 || input.has_pasted_images()
                 || input.has_pasted_texts()
@@ -1445,7 +1563,7 @@ impl OrbitApp {
         if self.rewind_transition_pending(cx) {
             return;
         }
-        if self.account_clone_pending || self.new_task_pending() {
+        if self.account_clone_pending || self.new_task_pending() || self.shell_blocks(cx) {
             return;
         }
         if self.send(CommandBody::CloneSession, "clone") {
@@ -1464,6 +1582,7 @@ impl OrbitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_sidebar_over(cx);
         if self.rewind_transition_pending(cx) {
             return;
         }
@@ -1494,11 +1613,6 @@ impl OrbitApp {
         cx: &mut Context<Self>,
     ) {
         if self.rewind_transition_pending(cx) {
-            return;
-        }
-        if self.account_switching {
-            self.toast_warning(tr!("accounts.switch_in_progress"));
-            cx.notify();
             return;
         }
         // Custom terminal surfaces cannot run offscreen; native blocking
@@ -1536,6 +1650,7 @@ impl OrbitApp {
         self.prompt_for_unknown_trust(&cwd, decision);
         let approved = decision.is_trusted();
         let launch = self.prepare_local_pi(&cwd, true, approved);
+        let parent = self.new_task_parent.take();
         // Dropping the foreground task on navigation cancels adoption, even
         // when the next task starts in the very same directory.
         self.new_task_spawn = Some(cx.spawn(async move |this, cx| {
@@ -1548,7 +1663,6 @@ impl OrbitApp {
                 if app.current_workspace.as_ref() != Some(&cwd)
                     || app.remote.is_some()
                     || app.client.is_some()
-                    || app.account_switching
                     || app.project_trust_for(&cwd).is_trusted() != approved
                 {
                     cx.notify();
@@ -1559,7 +1673,7 @@ impl OrbitApp {
                         let client = local.install(app);
                         app.adopt_client(client);
                         app.mcp_stamp = app.mcp.fingerprint_for(Some(&cwd));
-                        app.request_new_task();
+                        app.request_new_task(parent);
                         if app.client.is_some() {
                             app.refresh_catalogs();
                             app.probe_auth();
@@ -1587,14 +1701,22 @@ impl OrbitApp {
             self.swap_to_new_task_draft(cx);
             self.reset_new_task(cx);
             self.sync_review_context(cx);
-            self.request_new_task();
+            let parent = self.new_task_parent.take();
+            self.request_new_task(parent);
         }
         window.focus(&self.input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
-    fn request_new_task(&mut self) {
-        self.new_task_request = self.send_tracked(CommandBody::NewSession, "new_session");
+    /// `parent` is the session the task continues from, when it was asked for.
+    fn request_new_task(&mut self, parent: Option<PathBuf>) {
+        let parent_session = parent.map(|path| path.to_string_lossy().into_owned());
+        let linked = parent_session.is_some();
+        self.new_task_request =
+            self.send_tracked(CommandBody::NewSession { parent_session }, "new_session");
+        if linked && self.new_task_request.is_some() {
+            self.toast_info(tr!("session_tree.linked"));
+        }
         if self.new_task_request.is_none() {
             // Never allow the blank composer to send into the previous chat.
             self.drop_client();
@@ -1608,19 +1730,17 @@ impl OrbitApp {
         self.current_title = None;
         self.reset_session_name(cx);
         self.current_session_path = None;
-        self.added = 0;
-        self.removed = 0;
         self.context = None;
         self.session_usage = None;
         self.extension_widgets.clear();
         self.reset_turns(cx);
         self.reset_queue();
+        self.reset_review_log();
         // A brand-new task starts unscoped (Build) and waits for its own id:
         // clearing the id keeps a mode chosen on the New Task page pending
         // instead of writing it to the session we just parked.
         self.session_id = None;
-        self.workflow_pending = None;
-        self.workflow_mode = WorkflowMode::default();
+        self.forget_session_modes();
         self.remote = None;
         self.supervised_run = None;
     }
@@ -1748,11 +1868,6 @@ impl OrbitApp {
         if self.rewind_transition_pending(cx) {
             return;
         }
-        if self.account_switching {
-            self.toast_warning(tr!("accounts.switch_in_progress"));
-            cx.notify();
-            return;
-        }
         self.pending_session_rename = None;
         self.pending_session_branch = None;
         self.session_branch_ready = false;
@@ -1769,28 +1884,6 @@ impl OrbitApp {
         if self.current_session_path.as_ref() == Some(&session.path) {
             return;
         }
-        // Resolve and freeze the target binding before touching the outgoing
-        // process. A missing/corrupt account cannot silently open on Default.
-        let accounts = match self.provider_accounts.selection_for_session(&session.path) {
-            Ok(accounts) => accounts,
-            Err(error) => {
-                self.set_error_from("account_profiles", error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        if self
-            .lives
-            .get(&session.path)
-            .is_some_and(|parked| parked.accounts != accounts)
-        {
-            self.set_error_from(
-                "account_profiles",
-                "Session account selection disagrees with its parked process",
-            );
-            cx.notify();
-            return;
-        }
         self.cancel_new_task_settle();
         // Native dialogs and approvals stay pending with their own session.
         self.cancel_custom_surfaces(cx);
@@ -1798,17 +1891,10 @@ impl OrbitApp {
         // Its unsent composer text/attachments go with it, keyed to the file.
         self.save_composer_draft(cx);
         self.park_active_session();
-        if let Err(error) = self.provider_accounts.activate_session(&session.path) {
-            self.set_error_from("account_profiles", error.to_string());
-            cx.notify();
-            return;
-        }
         self.auth = AuthManager::new();
         self.quota = QuotaManager::new();
         self.provider_auth.clear();
         self.busy = false;
-        self.added = 0;
-        self.removed = 0;
         self.transcript = Transcript::new();
         // No client means the clock was not parked with a process. Drop it
         // either way so the outgoing session cannot leak into the next one;
@@ -1819,6 +1905,7 @@ impl OrbitApp {
         // worktree read against that session's checkpoints, and the
         // changed-files card listed its files.
         self.session_id = None;
+        self.forget_session_modes();
         self.push_turn_records(cx);
         // The queue belongs to the session we just left; the target's state
         // re-establishes it from `get_state`/`queue_update`.
@@ -1877,7 +1964,7 @@ impl OrbitApp {
         } else if let Some(parked) = self
             .lives
             .remove(&session.path)
-            .filter(|parked| parked.busy || parked.mcp_stamp == mcp_stamp)
+            .filter(|parked| parked.has_live_work() || parked.mcp_stamp == mcp_stamp)
         {
             // Resume a background run. The parked transcript is already up
             // to date (its events drain every tick); anything buffered in
@@ -1906,7 +1993,11 @@ impl OrbitApp {
             self.ask_replay = parked.interaction.ask_replay;
             self.dialog_focus_pending = self.dialog.is_some();
             self.approval_focus_pending = self.approval.is_some();
-            self.approval_highlight = 0;
+            self.approval_scroll = gpui::ScrollHandle::new();
+            self.approval_highlight = self
+                .approval
+                .as_ref()
+                .map_or(0, |request| request.first_highlight());
             self.ask_focus_pending = self.ask.is_some();
             // Requests received while parked have no UI entity yet. Reopen
             // the saved request only when there is no existing surface.
@@ -1920,14 +2011,17 @@ impl OrbitApp {
                     );
                 }
             }
-            self.added = parked.added;
-            self.removed = parked.removed;
             self.extension_widgets = parked.widgets;
             // pi re-emits `queue_update` only on a change, so a warm resume
             // restores the pending bar from the drained mirror instead.
             self.queue = parked.queue;
             self.queue_images = parked.queue_images;
+            self.shell = parked.shell;
+            self.tree_moves = parked.tree_moves;
+            // Its threads are read when `get_state` names the session.
+            self.review_sync = parked.review_sync;
             self.send(CommandBody::GetState, "get_state");
+            self.ask_for_review_command();
             self.refresh_context_stats();
             // A warm process already reported capabilities; a cheap refresh
             // keeps a long-parked session's auth/quota current.
@@ -2035,6 +2129,7 @@ impl OrbitApp {
     }
 
     pub(super) fn on_open_session(&mut self, session: SessionInfo, cx: &mut Context<Self>) {
+        self.close_sidebar_over(cx);
         self.switch_to_session(session, true, cx);
     }
 
@@ -2081,7 +2176,7 @@ impl OrbitApp {
         // The quota popover floats over the dock; do not leave it hanging.
         self.quota_popup_open = false;
         // One right dock at a time.
-        self.sidepane.update(cx, |pane, cx| pane.close(cx));
+        self.close_review(cx);
         if self.project_panel.read(cx).is_open() {
             self.project_panel.update(cx, |panel, cx| panel.close(cx));
         }
@@ -2089,6 +2184,8 @@ impl OrbitApp {
         // when pi auto-titled via `session_info_changed` and hasn't echoed
         // `sessionName` yet.
         self.seed_session_name_input(cx);
+        self.refresh_details_pull(true, cx);
+        self.refresh_details_instructions(cx);
         cx.notify();
     }
 
@@ -2119,6 +2216,7 @@ impl OrbitApp {
     pub(super) fn close_session_details(&mut self, cx: &mut Context<Self>) {
         if self.session_details_open {
             self.session_details_open = false;
+            self.details_pull_menu = None;
             cx.notify();
         }
     }
@@ -2162,6 +2260,7 @@ impl OrbitApp {
         Some(if generating {
             // In flight: a held face behind the spinner, nothing to press.
             button
+                .tip(tr!("session.generate_title"))
                 .render(&theme)
                 .cursor_default()
                 .bg(theme.overlay)
@@ -2199,6 +2298,7 @@ impl OrbitApp {
         if self.slash_commands.len() == before
             || self.branch_recovery.is_some()
             || self.rewind_fork_id.is_some()
+            || self.tree_move.is_some()
             || self.is_running()
         {
             return;
@@ -2300,7 +2400,7 @@ impl OrbitApp {
         // Review owns the right dock and would otherwise show beside the Git
         // page; opening Git replaces it. Opening Review closes Git in turn
         // (see `close_git_for_review`).
-        self.sidepane.update(cx, |pane, cx| pane.close(cx));
+        self.close_review(cx);
         self.git_panel.update(cx, |panel, cx| panel.show(cx));
         if self.remote.is_some() {
             self.refresh_remote_git(cx);
@@ -2434,6 +2534,10 @@ impl OrbitApp {
     /// Open the session a clicked notification announced, by session-file
     /// path. The banner may outlive its session (deleted, or the list is
     /// stale); a missing target is a no-op rather than an error.
+    ///
+    /// Whatever page covers the chat is left first, or the click would switch
+    /// out of sight. Unsaved subagent edits ask before Settings closes, and
+    /// discarding them comes back here.
     pub(super) fn activate_session_from_notification(
         &mut self,
         path: PathBuf,
@@ -2446,6 +2550,25 @@ impl OrbitApp {
             target = self.sessions.iter().find(|s| s.path == path).cloned();
         }
         if let Some(session) = target {
+            if self.guard_subagent_navigation(
+                subagents_ui::SubagentAction::OpenNotifiedSession(path),
+                cx,
+            ) {
+                return;
+            }
+            if self.settings_open {
+                self.close_settings_unchecked(cx);
+            }
+            if self.worktrees_open {
+                self.close_worktrees(cx);
+            }
+            if self.active_viewer().read(cx).is_open() {
+                self.close_files(cx);
+            }
+            self.sidepane
+                .update(cx, |pane, cx| pane.leave_full_width(cx));
+            self.composer_focus_pending = true;
+            // Leaves Git and Usage itself, also for the session already open.
             self.switch_to_session(session, true, cx);
         }
         cx.notify();
@@ -2595,7 +2718,7 @@ impl OrbitApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(TextSize::Small.px(&theme))
+                    .text_size(SESSION_DETAILS_TEXT.px(&theme))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_primary)
                     .child(tr!("session.session_details")),
@@ -2618,7 +2741,7 @@ impl OrbitApp {
             div()
                 .px(DynamicSpacing::Base12.px(&theme))
                 .pb(DynamicSpacing::Base04.px(&theme))
-                .text_size(TextSize::Small.px(&theme))
+                .text_size(SESSION_DETAILS_TEXT.px(&theme))
                 .text_color(theme.text_muted)
                 .child(tr!("session.no_active"))
         });
@@ -2632,7 +2755,7 @@ impl OrbitApp {
                 .flex()
                 .items_center()
                 .gap(DynamicSpacing::Base04.px(&theme))
-                .text_size(TextSize::Small.px(&theme));
+                .text_size(SESSION_DETAILS_TEXT.px(&theme));
 
             let title = self
                 .session_name
@@ -2653,7 +2776,8 @@ impl OrbitApp {
                     .debug_selector(|| "sess-title".into())
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .whitespace_normal()
+                    .line_clamp(2)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if untitled {
                         theme.text_muted
@@ -2684,7 +2808,7 @@ impl OrbitApp {
         // ── Environment ── where this session runs: the machine, the folder
         // and the checked-out branch. A remote session names its host and
         // leaves out the local branch, which would be the wrong machine's.
-        let mut environment = Self::details_section(tr!("session.environment"), false, theme);
+        let mut environment = Self::details_section(tr!("session.environment"), true, theme);
         match &self.remote {
             Some(host) => {
                 environment = environment.child(Self::details_row(
@@ -2705,13 +2829,8 @@ impl OrbitApp {
                         theme,
                     ))
                     .child(
-                        Self::details_row(
-                            "sess-folder",
-                            "icons/folder.svg",
-                            sessions::workspace_label(&workspace_path),
-                            Some(crate::skills::display_path(&workspace_path)),
-                            theme,
-                        )
+                        Self::details_line("sess-folder", "icons/folder.svg", theme)
+                            .child(Self::details_folder(&workspace_path, theme))
                         .tip(workspace_path.to_string_lossy().into_owned()),
                     )
                     .children(self.branch.as_ref().map(|branch| {
@@ -2736,6 +2855,11 @@ impl OrbitApp {
             }
         }
 
+        // Access is part of where the session runs: what it may do there.
+        environment = environment.child(self.access_row(theme));
+        environment = environment.children(self.instructions_row(theme, cx));
+        let servers_section = self.servers_section(theme, cx);
+
         // ── Model ── the provider's mark, the model, and the thinking level
         // on one line, as the composer's chips name them.
         let model_section = Self::details_section(tr!("session.detail_model"), true, theme).child(
@@ -2745,21 +2869,21 @@ impl OrbitApp {
                 .px(DynamicSpacing::Base12.px(&theme))
                 .flex()
                 .items_center()
-                .gap(DynamicSpacing::Base08.px(&theme))
+                .gap(DynamicSpacing::Base12.px(&theme))
                 .child(icon_dyn(
                     crate::model_selector::provider_icon(&self.model_provider),
                     IconSize::Medium.px(&theme),
                     provider_mark_color(&self.model_provider, &theme, theme.text_muted),
                 ))
-                .child(Self::details_label(
+                .child(Self::details_pair(
                     if model.is_empty() {
                         "—".to_string()
                     } else {
                         model
                     },
+                    (!thinking.is_empty()).then_some(thinking),
                     theme,
-                ))
-                .children((!thinking.is_empty()).then(|| Self::details_meta(thinking, theme))),
+                )),
         );
 
         // ── Context ── the window's fill as a short bar plus the numbers.
@@ -2793,11 +2917,11 @@ impl OrbitApp {
                                 )
                             });
                     row.child(Self::context_bar(fraction, theme))
-                        .child(Self::details_label(
+                        .child(Self::details_pair(
                             crate::context_meter::format_percent(usage).unwrap_or_default(),
+                            tokens,
                             theme,
                         ))
-                        .children(tokens.map(|tokens| Self::details_meta(tokens, theme)))
                 }
                 None => row.child(Self::details_meta_left(tr!("session.no_usage"), theme)),
             };
@@ -2886,14 +3010,19 @@ impl OrbitApp {
                 }))
         });
 
-        // ── Changes ── the working tree's counts with the two places they
-        // lead: Review beside the chat, and the Git page to commit. A remote
-        // session has no local tree, so the section is left out.
+        // ── Changes ── the branch's pull request, then what is not in it yet:
+        // git's own counts for the working tree, with Review beside the chat
+        // and the Git page to commit, or that page to push what is committed.
+        // With nothing left to do and a pull request to show, that row steps
+        // out. A remote session has no local tree, so the section is left out.
         let changes_section = self.remote.is_none().then(|| {
-            let dirty = self.added > 0 || self.removed > 0;
+            let tree = self.git_activity;
+            let dirty = tree.changes > 0;
+            let push = if dirty { None } else { self.details_push_label(cx) };
+            let tree_row = dirty || push.is_some() || !self.details_pull_found(cx);
             let action = |id: &'static str, label: String, open_git: bool| {
                 let this = this.clone();
-                Button::keyed(gpui::ElementId::Name(id.into()), ButtonVariant::Outline)
+                Button::keyed(gpui::ElementId::Name(id.into()), ButtonVariant::Secondary)
                     .label(label)
                     .on_click(&theme, move |_, _, cx| {
                         this.update(cx, |app, cx| {
@@ -2910,28 +3039,30 @@ impl OrbitApp {
             };
             let counts = if dirty {
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(DynamicSpacing::Base06.px(&theme))
-                    .text_size(TextSize::Small.px(&theme))
+                    .text_size(SESSION_DETAILS_TEXT.px(&theme))
                     .font_family(theme::code_font_family())
                     .child(
                         div()
                             .text_color(theme.success)
-                            .child(crate::ui::text::number("session-add", format!("+{}", self.added))),
+                            .child(crate::ui::text::number("session-add", format!("+{}", crate::usage::format::exact(tree.additions)))),
                     )
                     .child(
                         div()
                             .text_color(theme.error)
-                            .child(crate::ui::text::number("session-remove", format!("−{}", self.removed))),
+                            .child(crate::ui::text::number("session-remove", format!("−{}", crate::usage::format::exact(tree.deletions)))),
                     )
                     .into_any_element()
             } else {
-                Self::details_meta_left(tr!("sidepane.no_changes"), theme).into_any_element()
+                Self::details_meta_left(tr!("git_panel.working_tree_clean"), theme).into_any_element()
             };
-            Self::details_section(tr!("git_panel.section_changes"), true, theme).child(
+            Self::details_section(tr!("git_panel.section_changes"), true, theme)
+                .children(self.pull_block(theme, cx))
+                .children(tree_row.then(||
                 // Wraps rather than clips: at a large UI font or with longer
                 // translated labels the actions drop under the counts.
                 div()
@@ -2942,15 +3073,28 @@ impl OrbitApp {
                     .flex_wrap()
                     .items_center()
                     .gap(DynamicSpacing::Base08.px(&theme))
-                    .child(icon(
+                    // Lines up with the wider glyph gap of the other rows.
+                    .child(div().flex_none().mr(DynamicSpacing::Base04.px(&theme)).child(icon(
                         "icons/file-diff.svg",
                         IconSize::Medium.px(&theme),
                         theme.text_muted,
-                    ))
+                    )))
                     .child(counts)
-                    .child(action("sess-review", tr!("sidepane.review"), false))
-                    .children(dirty.then(|| action("sess-commit", tr!("git_panel.commit"), true))),
-            )
+                    // One unit, so the two wrap together.
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(DynamicSpacing::Base08.px(&theme))
+                            .children(
+                                dirty.then(|| action("sess-review", tr!("sidepane.review"), false)),
+                            )
+                            .children(
+                                dirty.then(|| action("sess-commit", tr!("git_panel.commit"), true)),
+                            )
+                            .children(push.map(|label| action("sess-push", label, true))),
+                    ),
+            ))
         });
 
         // ── Identifiers ── what a bug report or a script needs, each with
@@ -2978,27 +3122,38 @@ impl OrbitApp {
                     .children(no_session)
                     .children(name_block),
             )
-            .child(
-                environment
-                    .border_t_1()
-                    .border_color(theme.hairline_subtle()),
-            )
+            .child(environment)
+            .children(changes_section)
+            .children(servers_section)
             .child(model_section)
             .child(context_section)
             .children(activity_section)
             .children(usage_section)
-            .children(changes_section)
             .children(identifiers)
             .child(div().flex_none().h(DynamicSpacing::Base08.px(&theme)));
 
         // A flat dock like the Explorer: flush with the window's edges and
         // the chat, a hairline on its leading edge, glass over a full-window
         // wallpaper like the pages.
+        let resize = resize_handle(
+            "session-details-resize",
+            &theme,
+            ResizeAxis::Horizontal,
+            ResizeLook::Wash,
+        )
+        .debug_selector(|| "session-details-resize".into())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(px(6.))
+        .on_drag(SessionDetailsResize, |_, _, _, cx| cx.new(|_| DragGhost));
         div()
             .id("session-details-panel")
             .debug_selector(|| "session-details-panel".into())
+            .relative()
             .flex_none()
-            .w(px(SESSION_DETAILS_W))
+            .w(self.session_details_extent(&theme))
             .h_full()
             .flex()
             .flex_col()
@@ -3025,129 +3180,89 @@ impl OrbitApp {
                             .child(body),
                     ),
             )
+            // Last, so the grab strip lies over the pane's leading hairline.
+            .child(resize)
             .into_any_element()
     }
 
-    /// The top-bar quota chip: the rolling 5-hour limit of the provider the
-    /// active model is using — provider mark, window label, percentage, and
-    /// a context-style ring gauge — falling back to that provider's
-    /// most-constrained window or balance, then to the account that will run
-    /// out first. It stays provider-independent: everything comes from the
-    /// normalized [`QuotaReport`] list, so a new adapter needs no UI change.
-    /// `None` (hidden) when pi lacks `quota.*` or nothing has been reported.
-    pub(super) fn render_quota_chip(
-        &self,
-        compact: bool,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        // The chip is the only way into the usage popover, and the popover now
-        // carries the MCP status pane too. Render it when either side has
-        // something to show, so an MCP-only setup is not left without the
-        // control. `None` (hidden) when pi lacks `quota.*` and no MCP server
-        // is configured.
-        let mcp_chip = self.mcp_chip_parts(*theme::get(cx));
-        if self.quota.usage_reports(&self.model_provider).is_empty() && mcp_chip.is_none() {
-            return None;
-        }
-        let theme = *theme::get(cx);
-
-        // A top-bar chip like its neighbours: the meter's ink rests on the
-        // titlebar, and the hover/open state lifts it onto the shared chip
-        // glass (fill, stronger border), so the whole row reads as one quiet
-        // instrument line until the pointer reaches it.
-        let mut chip = header_chip(
-            div()
-                .id("top-quota")
-                .debug_selector(|| "top-quota".to_string())
-                .group(BUTTON_GROUP)
-                .relative()
-                .h(px(HEADER_CTRL_H))
-                // A Medium button's padding; the left keeps its extra 2px.
-                .pl(ButtonSize::Medium.padding_x(&theme) + DynamicSpacing::Base02.px(&theme))
-                .pr(ButtonSize::Medium.padding_x(&theme))
-                // The quota meter is a header chip: it takes the
-                // same button radius as the rest of the top-bar controls.
-                .rounded(header_ctrl_radius(&theme))
-                .flex()
-                .items_center()
-                .gap(DynamicSpacing::Base06.px(&theme))
-                .cursor_pointer(),
-            &theme,
-        )
-        .pressed()
-        .when(self.quota_popup_open, |s| header_lift(s, &theme))
-        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_quota_click))
-        .children(self.render_quota_popup(cx));
-
-        // Hairline between the account identity and the meter block: the
-        // two halves of the chip answer different questions (whose usage /
-        // how much is left) and deserve a visible seam.
-        let divider = || div().flex_none().w(px(1.)).h(px(13.)).bg(theme.hairline());
-
-        // The provider mark anchors every headline: the meter is only
-        // truthful if the account it belongs to is identified beside it. The
-        // mark alone keeps the status row short; its tooltip names the
+    /// The account's headline: provider mark, the window it is measured in and
+    /// how much of it is used, with a context-style ring; or its balance. The
+    /// rolling 5-hour limit of the provider the active model is using leads,
+    /// then that provider's most-constrained window or balance, then the
+    /// account that will run out first. It stays provider-independent:
+    /// everything comes from the normalized [`QuotaReport`] list, so a new
+    /// adapter needs no UI change. Empty when nothing is metered.
+    fn quota_headline(&self, compact: bool, theme: Theme) -> Vec<AnyElement> {
+        // The mark alone keeps the line short; its tooltip names the
         // provider, and the popover's cards spell every name out.
         let provider_head = |report: &QuotaReport| {
             div()
                 .id("status-quota-provider")
                 .debug_selector(|| "status-quota-provider".to_string())
+                .flex_none()
                 .flex()
                 .items_center()
                 .tip(providers::provider_display_name(&report.provider))
                 .child(icon_dyn(
                     provider_icon(&report.provider),
-                    IconSize::XSmall.px(&theme),
+                    IconSize::Medium.px(&theme),
                     provider_mark_color(&report.provider, &theme, theme.text_muted),
                 ))
+                .into_any_element()
         };
-
         match self.quota.headline(&self.model_provider) {
             QuotaHeadline::Window { report, window } => {
-                chip = chip.child(provider_head(report)).child(divider());
-                // Drop the window label when the title bar is tight so the
-                // session name still has room to truncate instead of colliding.
+                let mut parts = vec![provider_head(report)];
+                // The window's name is the first thing to go on a tight line.
                 if !compact {
-                    chip = chip.child(
+                    parts.push(
                         div()
                             .max_w(px(72.))
                             .truncate()
-                            .text_size(TextSize::XSmall.px(&theme))
+                            .text_size(TextSize::Small.px(&theme))
                             .text_color(theme.text_muted)
                             .child(if is_five_hour_window(window) {
                                 "5h".to_string()
                             } else {
                                 window.label.clone()
-                            }),
+                            })
+                            .into_any_element(),
                     );
                 }
                 if let Some(fraction) = window.fraction() {
-                    // Tabular figures keep the number from jittering as
-                    // usage ticks during a run. Like the context meter beside
-                    // it, the chip stays neutral with room to spare and takes
-                    // amber, then red, as the window runs out — colour
-                    // appearing is the signal. The popover keeps the full
-                    // green → amber → red scale for its per-window meters.
-                    let tint = if fraction >= QUOTA_WARN_FRACTION {
-                        quota_tint(fraction, theme)
-                    } else {
-                        theme.text_secondary
-                    };
-                    chip = chip
-                        .child(
-                            div()
-                                .font(crate::usage::view::num_font())
-                                .text_size(TextSize::Small.px(&theme))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tint)
-                                .child(crate::ui::text::number("session-percent", format!("{}%", (fraction * 100.0).round() as i32))),
-                        )
-                        .child(context_ring(
+                    // Tabular figures keep the number from jittering as usage
+                    // ticks during a run. The line stays neutral with room to
+                    // spare and takes amber, then red, as the window runs out
+                    // — colour appearing is the signal.
+                    let warned = fraction >= QUOTA_WARN_FRACTION;
+                    let ink = if warned { quota_tint(fraction, theme) } else { theme.text_primary };
+                    let ring = if warned { ink } else { theme.text_secondary };
+                    parts.push(
+                        div()
+                            .flex_none()
+                            .font(crate::usage::view::num_font())
+                            .text_size(TextSize::Small.px(&theme))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink)
+                            .child(crate::ui::text::number(
+                                "session-percent",
+                                tr!(
+                                    "session.percent_used",
+                                    percent = (fraction * 100.0).round() as i32
+                                ),
+                            ))
+                            .into_any_element(),
+                    );
+                    parts.push(
+                        context_ring(
                             fraction,
-                            tint,
+                            ring,
                             crate::context_meter::ring_track(Some(fraction), &theme),
-                        ));
+                        )
+                        .into_any_element(),
+                    );
                 }
+                parts
             }
             // A balance-only account (DeepSeek, OpenRouter) has no window to
             // meter; the amount is the whole story.
@@ -3157,53 +3272,96 @@ impl OrbitApp {
                 } else {
                     format!("{} {}", quota_amount(balance.amount), balance.currency)
                 };
-                chip = chip.child(provider_head(report)).child(divider()).child(
+                vec![
+                    provider_head(report),
                     div()
+                        .flex_none()
                         .font(crate::usage::view::num_font())
                         .text_size(TextSize::Small.px(&theme))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.text_primary)
-                        .child(crate::ui::text::number("session-balance", text)),
-                );
+                        .child(crate::ui::text::number("session-balance", text))
+                        .into_any_element(),
+                ]
             }
-            // Nothing metered anywhere (notes, errors): the chip keeps the
-            // popover reachable. With MCP servers configured it becomes the
-            // MCP status chip — the pane behind it is the only place their
-            // state is visible from the top bar.
-            QuotaHeadline::Quiet => match mcp_chip {
-                Some((dot, label)) => {
-                    chip = chip
-                        .child(icon(
-                            "icons/tools/mcp.svg",
-                            IconSize::Medium.px(&theme),
-                            theme.text_secondary,
-                        ))
-                        .child(div().size(px(6.)).rounded_full().bg(dot))
-                        .child(
-                            div()
-                                .text_size(TextSize::Small.px(&theme))
-                                .text_color(theme.text_secondary)
-                                .child(label),
-                        );
-                }
-                None => {
-                    chip = chip
-                        .child(icon(
-                            "icons/spark.svg",
-                            IconSize::Medium.px(&theme),
-                            theme.text_secondary,
-                        ))
-                        .child(
-                            div()
-                                .text_size(TextSize::Small.px(&theme))
-                                .text_color(theme.text_secondary)
-                                .child(tr!("session.usage")),
-                        );
-                }
-            },
+            QuotaHeadline::Quiet => Vec::new(),
         }
+    }
 
-        Some(chip.into_any_element())
+    /// Whether the top bar's usage pill shows the MCP servers' state: only when
+    /// no provider reports a limit or a balance to show there.
+    fn pill_shows_mcp(&self) -> bool {
+        matches!(self.quota.headline(&self.model_provider), QuotaHeadline::Quiet)
+            && self.mcp.servers().iter().any(|server| server.def.enabled)
+    }
+
+    /// The top bar's usage pill, the one place the quota headline shows. With
+    /// nothing metered it shows the MCP servers' state. Both open the one
+    /// popover, which holds a pane for each. `None` (hidden) when pi lacks
+    /// `quota.*` and no MCP server is configured.
+    pub(super) fn render_quota_chip(
+        &self,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let theme = *theme::get(cx);
+        let shows_mcp = self.pill_shows_mcp();
+        if !shows_mcp && self.quota.usage_reports(&self.model_provider).is_empty() {
+            return None;
+        }
+        let open = self.quota_popup_open;
+        let chip = header_chip(
+            div()
+                .id("top-quota")
+                .debug_selector(|| "top-quota".to_string())
+                .group(BUTTON_GROUP)
+                .relative()
+                .h(px(HEADER_CTRL_H))
+                .px(ButtonSize::Medium.padding_x(&theme))
+                .rounded(header_ctrl_radius(&theme))
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme))
+                .cursor_pointer(),
+            &theme,
+        )
+        .pressed()
+        .when(open, |s| header_lift(s, &theme))
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_quota_click))
+        .children(if open { self.render_quota_popup(cx) } else { None });
+
+        let label = |text: String| {
+            div()
+                .text_size(TextSize::Default.px(&theme))
+                .text_color(theme.text_secondary)
+                .child(text)
+        };
+        if let Some((dot, text)) = shows_mcp.then(|| self.mcp_chip_parts(theme)).flatten() {
+            return Some(
+                chip.child(icon(
+                    "icons/tools/mcp.svg",
+                    IconSize::Medium.px(&theme),
+                    theme.text_secondary,
+                ))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
+                .child(label(text))
+                .into_any_element(),
+            );
+        }
+        let headline = self.quota_headline(compact, theme);
+        Some(if headline.is_empty() {
+            // Nothing metered anywhere (notes, errors): the pill keeps the
+            // popover reachable.
+            chip.child(icon(
+                "icons/spark.svg",
+                IconSize::Medium.px(&theme),
+                theme.text_secondary,
+            ))
+            .child(label(tr!("session.usage")))
+            .into_any_element()
+        } else {
+            chip.children(headline).into_any_element()
+        })
     }
 
     /// The quota popover: every connected provider's windows and balances,
@@ -3248,7 +3406,7 @@ impl OrbitApp {
         // without adding a row (the body cap math below depends on this
         // header's height).
         let tab = self.quota_popup_tab;
-        let mut tabs = ButtonGroup::new(SegmentFill::Active).size(ButtonSize::Default);
+        let mut tabs = ButtonGroup::new();
         for candidate in QuotaPopupTab::ALL {
             let this = this.clone();
             tabs = tabs
@@ -3394,8 +3552,8 @@ impl OrbitApp {
             .child(header)
             .child(body);
 
-        // The chip sits in the top bar, so the popover hangs below it,
-        // end-aligned with the chip's right edge. It enters on `Travel`: this is
+        // Below the top bar's pill, or above the context row at the composer's
+        // foot; end-aligned with the control's right edge. It enters on `Travel`: this is
         // a panel of data that moves as a whole, not a menu that follows the
         // pointer.
         Some(
@@ -3506,11 +3664,6 @@ impl OrbitApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let open = self.quota_hidden_open;
-        let chevron = if open {
-            "icons/chevron-down.svg"
-        } else {
-            "icons/chevron-right.svg"
-        };
         let mut group = div()
             .debug_selector(|| "quota-hidden".to_string())
             .w_full()
@@ -3531,7 +3684,13 @@ impl OrbitApp {
                     .rounded(Radius::Medium.px(&theme))
                     .lift(&theme, Lift::state(&theme))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_quota_hidden_toggle))
-                    .child(icon(chevron, IconSize::XSmall.px(&theme), theme.text_muted))
+                    .child(crate::ui::icon::disclosure_chevron(
+                        "quota-hidden-caret",
+                        open,
+                        IconSize::XSmall.px(&theme),
+                        theme.text_muted,
+                        &theme,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -3657,20 +3816,16 @@ impl OrbitApp {
     }
 
     /// Open or close the top-bar usage popover. Opening picks the pane that
-    /// matches the chip the user clicked: when the chip is showing the MCP
-    /// status chip (nothing metered), the popover opens on the MCP pane
-    /// instead of an empty provider list.
+    /// matches the pill: MCP when it shows the servers, the providers
+    /// otherwise.
     pub(super) fn toggle_quota_popup(&mut self, cx: &mut Context<Self>) {
         self.quota_popup_open = !self.quota_popup_open;
         if self.quota_popup_open {
-            let theme = *theme::get(cx);
-            let quiet = matches!(
-                self.quota.headline(&self.model_provider),
-                QuotaHeadline::Quiet
-            );
-            if quiet && self.mcp_chip_parts(theme).is_some() {
-                self.quota_popup_tab = QuotaPopupTab::Mcp;
-            }
+            self.quota_popup_tab = if self.pill_shows_mcp() {
+                QuotaPopupTab::Mcp
+            } else {
+                QuotaPopupTab::Providers
+            };
         }
         cx.notify();
     }
@@ -3713,7 +3868,7 @@ impl OrbitApp {
                     .gap(DynamicSpacing::Base02.px(&theme))
                     .child(
                         div()
-                            .text_size(TextSize::Small.px(&theme))
+                            .text_size(SESSION_DETAILS_TEXT.px(&theme))
                             .text_color(theme.text_muted)
                             .child(label),
                     )
@@ -3726,8 +3881,7 @@ impl OrbitApp {
                             .w_full()
                             .min_w_0()
                             .font_family(theme::code_font_family())
-                            .text_size(theme.code_px(12.))
-                            .line_height(theme.code_px(17.))
+                            .text_size(SESSION_DETAILS_TEXT.px(&theme))
                             .text_color(theme.text_primary)
                             .whitespace_normal()
                             .child(if value.is_empty() {
@@ -3750,21 +3904,28 @@ impl OrbitApp {
 
     /// One titled group of the session-details panel. `rule` draws the
     /// quiet hairline that separates it from the group above.
-    fn details_section(title: String, rule: bool, theme: Theme) -> Div {
+    pub(super) fn details_section(title: String, rule: bool, theme: Theme) -> Div {
         div()
             .flex_none()
             .flex()
             .flex_col()
-            .pt(DynamicSpacing::Base12.px(&theme))
-            .pb(DynamicSpacing::Base06.px(&theme))
+            .pb(DynamicSpacing::Base08.px(&theme))
+            // Inset to the text, so the groups read as one page.
             .when(rule, |section| {
-                section.border_t_1().border_color(theme.hairline_subtle())
+                section.child(
+                    div()
+                        .flex_none()
+                        .mx(DynamicSpacing::Base12.px(&theme))
+                        .h(px(1.))
+                        .bg(theme.hairline_subtle()),
+                )
             })
             .child(
                 div()
                     .px(DynamicSpacing::Base12.px(&theme))
+                    .pt(DynamicSpacing::Base12.px(&theme))
                     .pb(DynamicSpacing::Base06.px(&theme))
-                    .text_size(TextSize::Small.px(&theme))
+                    .text_size(SESSION_DETAILS_TEXT.px(&theme))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_secondary)
                     .child(title),
@@ -3772,7 +3933,7 @@ impl OrbitApp {
     }
 
     /// An inspector row: glyph, primary label, and a muted trailing value
-    /// that truncates first so the label stays readable.
+    /// that drops under the label when the two do not fit on one line.
     pub(super) fn details_row(
         id: &'static str,
         glyph: &'static str,
@@ -3780,16 +3941,52 @@ impl OrbitApp {
         meta: Option<String>,
         theme: Theme,
     ) -> Stateful<Div> {
+        Self::details_line(id, glyph, theme).child(Self::details_pair(label, meta, theme))
+    }
+
+    /// The frame of an inspector row: its glyph, then whatever it says.
+    pub(super) fn details_line(
+        id: impl Into<gpui::ElementId>,
+        glyph: &'static str,
+        theme: Theme,
+    ) -> Stateful<Div> {
         div()
             .id(id)
             .min_h(theme.ui_px(SESSION_DETAILS_ROW_H))
             .px(DynamicSpacing::Base12.px(&theme))
+            .py(DynamicSpacing::Base04.px(&theme))
             .flex()
             .items_center()
-            .gap(DynamicSpacing::Base08.px(&theme))
+            .gap(DynamicSpacing::Base12.px(&theme))
             .child(icon(glyph, IconSize::Medium.px(&theme), theme.text_muted))
-            .child(Self::details_label(label, theme))
-            .children(meta.map(|meta| Self::details_meta(meta, theme)))
+    }
+
+    /// The folder's name, then where it is. The path leaves the name out, so
+    /// it is short enough to sit beside it.
+    fn details_folder(path: &std::path::Path, theme: Theme) -> Div {
+        let parent = path.parent().map(crate::skills::display_path).map(|parent| {
+            // The home folder itself comes back as `~/`.
+            match parent.strip_suffix('/') {
+                Some(home) if !home.is_empty() => home.to_string(),
+                _ => parent,
+            }
+        });
+        Self::details_ends(theme)
+            .justify_start()
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_color(theme.text_primary)
+                    .child(sessions::workspace_label(path)),
+            )
+            .children(parent.map(|parent| {
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_color(theme.text_muted)
+                    .child(parent)
+            }))
     }
 
     /// A figure row: a muted label leading and the value trailing in
@@ -3810,61 +4007,71 @@ impl OrbitApp {
             .px(DynamicSpacing::Base12.px(&theme))
             .flex()
             .items_center()
-            .gap(DynamicSpacing::Base08.px(&theme))
-            .text_size(TextSize::Small.px(&theme))
+            .child(
+                Self::details_ends(theme)
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(theme.text_muted)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(DynamicSpacing::Base08.px(&theme))
+                            .font(crate::ui::style::text::num_font())
+                            .children(note.map(|(note, ink)| div().text_color(ink).child(note)))
+                            .child(
+                                div()
+                                    .text_color(theme.text_primary)
+                                    .child(crate::ui::text::number("session-stat", value)),
+                            ),
+                    ),
+            )
+    }
+
+    /// A label and its value: at the row's two ends while both fit, the value
+    /// on a line of its own below when they do not. Only a value longer than
+    /// the whole row is cut.
+    pub(super) fn details_pair(label: String, value: Option<String>, theme: Theme) -> Div {
+        Self::details_ends(theme)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .max_w_full()
                     .truncate()
-                    .text_color(theme.text_muted)
+                    .text_color(theme.text_primary)
                     .child(label),
             )
-            .children(note.map(|(note, ink)| {
+            .children(value.map(|value| {
                 div()
-                    .flex_none()
-                    .font(crate::ui::style::text::num_font())
-                    .text_color(ink)
-                    .child(note)
+                    .max_w_full()
+                    .truncate()
+                    .text_color(theme.text_muted)
+                    .child(value)
             }))
-            .child(
-                div()
-                    .flex_none()
-                    .font(crate::ui::style::text::num_font())
-                    .text_color(theme.text_primary)
-                    .child(crate::ui::text::number("session-stat", value)),
-            )
     }
 
-    fn details_label(text: String, theme: Theme) -> Div {
+    /// The wrapping line behind every label and value in the panel.
+    pub(super) fn details_ends(theme: Theme) -> Div {
         div()
-            .flex_shrink_0()
-            .max_w(px(SESSION_DETAILS_W * 0.6))
-            .truncate()
-            .text_size(TextSize::Small.px(&theme))
-            .text_color(theme.text_primary)
-            .child(text)
-    }
-
-    /// The trailing value: right-aligned, muted, and the first to give way.
-    fn details_meta(text: String, theme: Theme) -> Div {
-        div().flex_1().min_w_0().flex().justify_end().child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(TextSize::Small.px(&theme))
-                .text_color(theme.text_muted)
-                .child(text),
-        )
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x(DynamicSpacing::Base08.px(&theme))
+            .text_size(SESSION_DETAILS_TEXT.px(&theme))
     }
 
     /// A muted note that fills a row on its own ("No changes").
-    fn details_meta_left(text: String, theme: Theme) -> Div {
+    pub(super) fn details_meta_left(text: String, theme: Theme) -> Div {
         div()
             .flex_1()
             .min_w_0()
             .truncate()
-            .text_size(TextSize::Small.px(&theme))
+            .text_size(SESSION_DETAILS_TEXT.px(&theme))
             .text_color(theme.text_muted)
             .child(text)
     }
@@ -3914,8 +4121,12 @@ impl OrbitApp {
     }
 
     /// Git opens full width. Its sidebar toggle never changes the saved chat layout.
+    /// In a window too narrow for it, the sidebar is a panel over the page, and
+    /// that is what its toggle opens.
     pub(super) fn active_sidebar_visible(&self) -> bool {
-        if self.git_open && !self.settings_open {
+        if self.window_step.sidebar_floats() {
+            self.sidebar_over
+        } else if self.git_open && !self.settings_open {
             self.git_sidebar_visible
         } else {
             self.sidebar_visible
@@ -3923,10 +4134,46 @@ impl OrbitApp {
     }
 
     pub(super) fn set_active_sidebar_visible(&mut self, visible: bool) {
-        if self.git_open && !self.settings_open {
+        if self.window_step.sidebar_floats() {
+            self.sidebar_over = visible;
+        } else if self.git_open && !self.settings_open {
             self.git_sidebar_visible = visible;
         } else {
             self.sidebar_visible = visible;
+        }
+    }
+
+    /// Close the sidebar where it lies over the page: a choice was made in it, or
+    /// the reader is done with it. Answers whether it was open.
+    pub(super) fn close_sidebar_over(&mut self, cx: &mut Context<Self>) -> bool {
+        if !std::mem::take(&mut self.sidebar_over) {
+            return false;
+        }
+        self.sidebar_cursor = None;
+        self.clear_session_card(cx);
+        cx.notify();
+        true
+    }
+
+    /// Close whichever right dock is open.
+    pub(super) fn close_right_dock(&mut self, cx: &mut Context<Self>) {
+        self.close_review(cx);
+        self.project_panel.update(cx, |panel, cx| panel.close(cx));
+        self.session_details_open = false;
+        self.subagent_dock_open = false;
+        self.covered_draft = None;
+        cx.notify();
+    }
+
+    /// A floating dock lies over the composer and the reader has started to
+    /// type: the dock closes, so the caret is never out of sight.
+    pub(crate) fn uncover_composer(&mut self, cx: &mut Context<Self>) {
+        let typed = self
+            .covered_draft
+            .as_ref()
+            .is_some_and(|draft| self.input.read(cx).text() != *draft);
+        if typed {
+            self.close_right_dock(cx);
         }
     }
 
@@ -3944,7 +4191,7 @@ impl OrbitApp {
                 window.focus(&self.input.read(cx).focus_handle(cx), cx);
             }
         }
-        if !self.git_open || self.settings_open {
+        if !self.window_step.sidebar_floats() && (!self.git_open || self.settings_open) {
             self.record_arrangement(cx);
         }
     }
@@ -3966,7 +4213,13 @@ impl OrbitApp {
     pub(super) fn toggle_side_pane(&mut self, cx: &mut Context<Self>) {
         self.sync_review_target(cx);
         let pane_open = self.sidepane.read(cx).is_open();
-        if !pane_open {
+        if pane_open {
+            if !self.keep_open_comment(cx) {
+                self.sidepane.update(cx, |pane, cx| pane.hide(cx));
+                cx.notify();
+                return;
+            }
+        } else {
             // Opening Review replaces the Git page, which shares the window.
             self.close_git_for_review(cx);
             // One right dock at a time.
@@ -4093,7 +4346,7 @@ impl OrbitApp {
         if opening {
             // The Explorer and the Review pane are mutually exclusive right
             // docks: opening the tree closes Review — and the session details.
-            self.sidepane.update(cx, |pane, cx| pane.close(cx));
+            self.close_review(cx);
             self.session_details_open = false;
             self.subagent_dock_open = false;
             self.computer_enlarged = false;
@@ -4670,8 +4923,7 @@ pub(super) fn quota_provider_card(
     if let Some(plan) = &report.plan {
         header = header.child(app.provider_badge(
             plan,
-            theme.accent_text,
-            theme.accent.opacity(0.12),
+            Tone::Accent,
             theme,
         ));
     }
@@ -4749,7 +5001,6 @@ pub(super) fn quota_provider_card(
                 fraction,
                 quota_tint(fraction, theme),
                 ProgressSize::Medium,
-                ProgressTrack::Solid,
                 None,
             ));
         }

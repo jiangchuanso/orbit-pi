@@ -1,6 +1,6 @@
 [package]
 name = "orbit-pi"
-version = "0.2.29"
+version = "0.2.34"
 description = "Native GPUI workbench for the pi coding agent"
 edition.workspace = true
 license.workspace = true
@@ -218,12 +218,20 @@ raw-window-handle = "0.6"
 # messaging) the icon extraction needs.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # `GetLocaleInfoEx`: the reader's time format (`os_uses_24h_clock`).
+    "Win32_Globalization",
+    # `PlaySoundW` for the alert sound (`notifications`).
+    "Win32_Media_Audio",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
+    # `CoInitializeEx` for the thread that opens files and links (`platform`).
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     # `GetModuleHandleW` for the tray icon's helper window (`tray::windows`).
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    # `SHELLEXECUTEINFOW` names `HKEY`, which lives here.
+    "Win32_System_Registry",
     # `CreateMutexW` for the one-instance guard (`platform`); its signature
     # names `SECURITY_ATTRIBUTES`, which lives behind `Win32_Security`.
     "Win32_Security",
@@ -239,6 +247,10 @@ windows-sys = { version = "0.61", features = [
 # its own thread.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }
+# Ask whether a notification service is running, so Settings can say when
+# banners cannot appear (`notifications.rs`). GPUI posts the banners through
+# this same crate, so it adds no package.
+notify-rust = "4"
 
 [build-dependencies]
 # Embeds the Windows icon, version metadata, and per-monitor-DPI manifest into

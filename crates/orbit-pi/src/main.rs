@@ -39,6 +39,7 @@ macro_rules! tr_cow {
 mod access;
 mod agent_call_display;
 mod annotation;
+mod review_comments;
 mod app;
 mod app_icon;
 mod archive;
@@ -46,6 +47,7 @@ mod ask;
 mod assets;
 mod attachments;
 mod auth;
+mod auto_fix;
 mod auto_title;
 mod backdrop;
 mod branch_picker;
@@ -70,8 +72,10 @@ mod dialog;
 mod diff_view;
 mod explorer;
 mod export_prefs;
+mod fast_mode;
 mod favorites;
 mod gh;
+mod gh_html;
 mod gh_templates;
 mod git;
 mod git_accounts;
@@ -86,6 +90,9 @@ mod http;
 mod i18n;
 mod issue_message;
 mod layout;
+mod keybindings;
+mod last_thinking;
+mod small_store;
 mod main_window;
 mod menubar;
 mod mcp;
@@ -102,6 +109,7 @@ mod pi_install;
 mod pi_update;
 mod pins;
 mod platform;
+mod request_budget;
 mod session_order;
 // Frame-time sampling for the render baseline. Debug builds only: a release
 // binary must not carry a frame hook or a recorder.
@@ -117,6 +125,8 @@ mod quota;
 mod quota_hidden;
 mod quota_alerts;
 mod recent_models;
+mod recommended_models;
+mod recommended_thinking;
 mod remote_machine;
 mod remote_ports;
 mod transfer;
@@ -128,10 +138,12 @@ mod review;
 mod review_image;
 mod rewind;
 mod rewind_picker;
+mod session_tree;
 mod right_dock;
 mod rpc_patches;
 mod run_activity;
 mod server_clone;
+mod sandbox;
 mod session_defaults;
 mod session_retention;
 mod sessions;
@@ -145,6 +157,7 @@ mod subagent_file;
 mod subagents;
 mod terminal;
 mod theme;
+mod thinking_defaults;
 mod toast;
 mod transcript;
 mod transcript_view;
@@ -193,6 +206,8 @@ actions!(
         LineRight,
         SelectLineLeft,
         SelectLineRight,
+        ParagraphStart,
+        ParagraphEnd,
         Home,
         End,
         Paste,
@@ -219,6 +234,8 @@ actions!(
         ToggleCommandPalette,
         ToggleModelMenu,
         ToggleThinkingMenu,
+        CycleModel,
+        CycleThinking,
         CopyLastResponse,
         OpenSelectionMenu,
         PrevTurn,
@@ -267,7 +284,8 @@ actions!(
         PickerCancel,
         PickerConfirm,
         PickerSelectNext,
-        PickerSelectPrev
+        PickerSelectPrev,
+        PickerRemoveRecent
     ]
 );
 // New-task folder chip: native button activation while its focus handle owns
@@ -461,7 +479,9 @@ actions!(
 // Review-pane tree navigation (bound to the `ReviewDiffTree` context on the
 // pane's tree column). Rows move with the arrows; `n`/`p` jump files, `]`/`[`
 // jump hunks in the diff, `e`/`c` expand or collapse every file, and Escape
-// hands focus back to the composer.
+// hands focus back to the composer. `m` puts a cursor on the diff's lines: the
+// arrows then move it (with Shift, extend it), Enter comments, Escape leaves it.
+// `t` steps through the open comment threads.
 actions!(
     review_keys,
     [
@@ -474,8 +494,22 @@ actions!(
         ReviewHunkPrev,
         ReviewExpandAll,
         ReviewCollapseAll,
+        ReviewComment,
+        ReviewExtendNext,
+        ReviewExtendPrev,
+        ReviewThreadNext,
+        ReviewThreadPrev,
         ReviewClose
     ]
+);
+
+// A review comment's text field in the diff (bound to the `ReviewCommentField`
+// context on the field, which also carries `Composer`). It takes several lines:
+// Enter breaks the line, the primary modifier + Enter saves, Escape closes the
+// field, warning first when that would lose text.
+actions!(
+    review_comment_keys,
+    [ReviewCommentSave, ReviewCommentCancel]
 );
 
 // Focus traversal: Tab / Shift-Tab walk the focusable surfaces. Contexts
@@ -489,6 +523,14 @@ actions!(focus_keys, [FocusNext, FocusPrev]);
 #[action(namespace = orbit_keys, no_json)]
 pub struct OpenSessionSlot {
     pub slot: usize,
+}
+
+/// Run a command that has no action type of its own: one the palette lists and
+/// only a key the person added can reach.
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = orbit_keys, no_json)]
+pub struct RunAppCommand {
+    pub id: commands::CommandId,
 }
 
 /// GPUI's static `KeyBinding::new` rejects `secondary-`. Load these built-in
@@ -521,23 +563,30 @@ fn startup_registers_registry_and_editor_shortcuts(cx: &mut gpui::TestAppContext
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    // The app-command keymap comes from the command registry
-    // (`commands::BINDINGS`), so a chord and the chip that advertises it can
-    // never drift apart. Text-entry and modal keymaps below stay literal:
-    // they are conventions, not commands.
-    cx.bind_keys(commands::key_bindings(cx));
     // ⌘⌥P starts or stops a frame-time capture (`src/perf.rs`). Debug builds
     // only, and deliberately outside the command registry: it is a developer
     // tool, not a user command, so it must not appear in the palette or help.
     // Two chords, on purpose: `alt` participates in macOS character composition
     // (⌥P types "π"), and a chord that never fires is indistinguishable from a
-    // sampler that never ran. `⌘⇧P` carries no such ambiguity.
+    // sampler that never ran. `⌘⇧P` carries no such ambiguity. First, so a
+    // key the person chose wins over them.
     #[cfg(debug_assertions)]
     cx.bind_keys([
         key_binding(cx, "secondary-alt-p", RecordFrameTimes, None),
         key_binding(cx, "secondary-shift-p", RecordFrameTimes, None),
     ]);
-    cx.bind_keys([
+    // The app-command keymap comes from the command registry
+    // (`commands::BINDINGS`), so a chord and the chip that advertises it can
+    // never drift apart. The text-entry and modal keymaps stay literal: they
+    // are conventions, not commands. They come last, so typing wins a tie.
+    cx.bind_keys(commands::key_bindings(cx));
+    cx.bind_keys(literal_bindings(cx));
+}
+
+/// Text entry, modal and focus keys, which no command may take
+/// (`keybindings::Reserved`).
+pub(crate) fn literal_bindings(cx: &App) -> Vec<KeyBinding> {
+    let mut bindings = vec![
         // Focus traversal: every surface with a focus handle is reachable
         // without the mouse. The composer's `Tab` (autocomplete accept) and
         // the terminal's re-bind below take precedence at their depth.
@@ -628,6 +677,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", PickerConfirm, Some("Picker")),
         KeyBinding::new("up", PickerSelectPrev, Some("Picker")),
         KeyBinding::new("down", PickerSelectNext, Some("Picker")),
+        // The key browsers forget a suggestion with, and Backspace for Mac
+        // keyboards without a Delete key.
+        KeyBinding::new("shift-delete", PickerRemoveRecent, Some("Picker")),
+        KeyBinding::new("shift-backspace", PickerRemoveRecent, Some("Picker")),
         // New-task folder trigger — Enter and Space open its picker while the
         // chip, rather than the composer, owns focus.
         KeyBinding::new("enter", OpenWorkspacePicker, Some("NewTaskFolder")),
@@ -750,6 +803,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", AnnotationCommentConfirm, Some("AnnotationComment")),
         KeyBinding::new("escape", AnnotationCommentCancel, Some("AnnotationComment")),
         KeyBinding::new("backspace", AnnotationCommentBackspace, Some("AnnotationComment")),
+        // A review comment's field: several lines, like the commit message.
+        KeyBinding::new("enter", Newline, Some("ReviewCommentField")),
+        key_binding(cx, "secondary-enter", ReviewCommentSave, Some("ReviewCommentField")),
+        KeyBinding::new("escape", ReviewCommentCancel, Some("ReviewCommentField")),
         // Git commit message. The field carries `Composer GitCommitMessage`,
         // so caret/clipboard keys stay live; Enter inserts a newline (a commit
         // message is edited, not sent) and the primary modifier + Enter
@@ -810,10 +867,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         // disclosure button.
         KeyBinding::new("enter", ActivityToggle, Some("ActivityToggle")),
         KeyBinding::new("space", ActivityToggle, Some("ActivityToggle")),
-    ]);
+    ];
     // Ctrl+arrow moves by word off macOS; registered later so it wins over secondary-left/right.
     if !cx.platform_info().is_mac() {
-        cx.bind_keys([
+        bindings.extend([
             KeyBinding::new("ctrl-left", WordLeft, Some("Composer")),
             KeyBinding::new("ctrl-right", WordRight, Some("Composer")),
             KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Composer")),
@@ -824,6 +881,36 @@ pub(crate) fn bind_keys(cx: &mut App) {
             KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Editor")),
         ]);
     }
+    bindings.extend(control_key_bindings(cx.platform_info().is_mac()));
+    bindings
+}
+
+/// The Ctrl keys macOS text fields and shells share (issue #266). Off macOS,
+/// Ctrl is the primary modifier: A selects all, and B, F, N and P are app
+/// commands that keep their keys, which leaves E.
+pub(crate) fn control_key_bindings(mac: bool) -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    for context in ["Composer", "Editor"].map(Some) {
+        bindings.push(KeyBinding::new("ctrl-e", ParagraphEnd, context));
+        if mac {
+            bindings.extend([
+                KeyBinding::new("ctrl-a", ParagraphStart, context),
+                KeyBinding::new("ctrl-b", Left, context),
+                KeyBinding::new("ctrl-f", Right, context),
+                KeyBinding::new("ctrl-p", Up, context),
+                KeyBinding::new("ctrl-n", Down, context),
+            ]);
+        }
+    }
+    if mac {
+        // A picker's filter field is a `Composer` too: last, so these move the
+        // highlight, as its arrows do.
+        bindings.extend([
+            KeyBinding::new("ctrl-p", PickerSelectPrev, Some("Picker")),
+            KeyBinding::new("ctrl-n", PickerSelectNext, Some("Picker")),
+        ]);
+    }
+    bindings
 }
 
 /// The native macOS menu bar. GPUI dispatches these as ordinary actions
@@ -934,6 +1021,7 @@ fn main() {
         // Rename the process before the menu bar is built so macOS labels the
         // application menu "Orbit" instead of the executable (`orbit-pi`).
         platform::set_process_name("Orbit");
+        keybindings::init(cx);
         bind_keys(cx);
         theme::init(cx);
         // Adopt the persisted interface language before the first paint (and
@@ -960,6 +1048,8 @@ fn main() {
         // `main_window` owns the one window and the shell it renders; the
         // reopen handler registered above re-opens it from the Dock.
         main_window::open(cx);
+
+        subagents::prune_status_files();
 
         // If this launch replaced an older build, tell the waiting helper the
         // new window is up so it can commit the swap instead of rolling back.

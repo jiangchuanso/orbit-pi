@@ -33,13 +33,13 @@
 //! Sections: Summary · Usage over time · Breakdown · Records · Daily activity.
 
 use crate::motion::{Lift, LiftExt, Lifted};
-use crate::ui::popover::anchored_menu;
+use crate::ui::popover::row_menu;
 use crate::ui::button::{Button, ButtonVariant};
-use crate::ui::button::{ButtonGroup, SegmentFill};
-use crate::ui::button::{IconButton, IconButtonVariant, LinkButton};
-use crate::ui::chip::{Badge, BadgeFill};
+use crate::ui::button::{ButtonGroup};
+use crate::ui::button::{IconButton, LinkButton};
+use crate::ui::chip::{Badge};
 use crate::ui::card::{card, section, stat_tile};
-use crate::ui::feedback::{progress_bar, ProgressSize, ProgressTrack};
+use crate::ui::feedback::{progress_bar, ProgressSize};
 use crate::ui::field::search_field;
 use crate::ui::popover::{popover_list, PopoverExt};
 use std::rc::Rc;
@@ -71,9 +71,12 @@ use crate::model_selector::provider_icon;
 use crate::theme::tokens::{
     context_menu, panel, picker, ButtonSize, DynamicSpacing, IconSize, Radius, TextSize,
 };
+use crate::theme::Tone;
 use crate::theme::{self, Theme};
 use crate::transcript_view::activity_icon;
 use crate::ui::glyph::{icon_tile, TileLook};
+use crate::ui::a11y::A11yExt;
+use crate::ui::style::control::TipExt;
 use crate::ui::prelude::{
     button_frame, context_menu_separator, empty_state_glyph, icon, icon_button_frame, icon_dyn,
     picker_entry, provider_mark_color,
@@ -82,7 +85,6 @@ use crate::ui::table::{
     cell_shell, data_table, empty_cell, status_badge, table_row, text_cell, two_line_cell, Column,
     SortState, TableHandlers, FILL_SLACK, HEADER_H, ROW_H,
 };
-use crate::ui::tooltip::Tooltip;
 
 /// Inner column width for a data surface (§58): wide enough for a full table,
 /// narrow enough that the eye does not have to travel a metre.
@@ -119,36 +121,10 @@ impl Render for UsagePage {
             1
         };
 
-        // DEBUG-PERF (temporary): stamp the frame's phases.
-        let t_render = std::time::Instant::now();
-        let first = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
-        let first_w = first.clone();
-        let probe_a = gpui::canvas(
-            move |_, _, _| first_w.set(Some(std::time::Instant::now())),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_0();
-        let first_r = first.clone();
-        let probe_z = gpui::canvas(
-            |_, _, _| (),
-            move |_, _, _, _| {
-                if let Some(pre) = first_r.get() {
-                    eprintln!(
-                        "PERF frame build+layout {:?} prepaint+paint {:?}",
-                        pre - t_render,
-                        pre.elapsed()
-                    );
-                }
-            },
-        )
-        .absolute()
-        .size_0();
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(probe_a)
             .bg(theme.page_canvas())
             .text_color(theme.text_primary)
             .font_family(theme::ui_font_family())
@@ -178,17 +154,10 @@ impl Render for UsagePage {
                                     .pt(DynamicSpacing::Base20.px(&theme))
                                     .flex()
                                     .flex_col()
-                                    .child({
-                                // DEBUG-PERF (temporary)
-                                let t0 = std::time::Instant::now();
-                                let el = self.body(theme, kpi_cols, window, cx);
-                                eprintln!("PERF usage body build {:?}", t0.elapsed());
-                                el
-                            }),
+                                    .child(self.body(theme, kpi_cols, window, cx)),
                             ),
                     ),
             )
-            .child(probe_z)
     }
 }
 
@@ -207,6 +176,7 @@ impl UsagePage {
             .child(
                 Button::keyed("usage-top-back", ButtonVariant::Ghost)
                     .size(ButtonSize::Medium)
+                    .tip(tr!("view.back"))
                     .render(&theme)
                 .on_mouse_down(MouseButton::Left, {
                     let entity = cx.entity();
@@ -219,25 +189,14 @@ impl UsagePage {
                     ButtonSize::Medium.icon_size().px(&theme),
                     theme.text_secondary,
                 ))
-                .child(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child(tr!("view.back")),
-                ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(DynamicSpacing::Base06.px(&theme))
-                    .child(icon(
-                        "icons/chart-analysis.svg",
-                        IconSize::Medium.px(&theme),
-                        theme.text_secondary,
-                    ))
                     .child(
                         div()
-                            .text_size(TextSize::Large.px(&theme))
+                            .text_size(TextSize::Default.px(&theme))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .child(tr!("view.usage")),
@@ -278,7 +237,6 @@ impl UsagePage {
                     .text_color(theme.text_muted)
                     .child(status)
             }))
-            .child(self.export_control(theme, has_data, cx))
             // The label never changes: only the glyph turns, so the button
             // keeps its width and the toolbar never shifts. The freshness
             // label beside it says "Refreshing…" in words.
@@ -296,6 +254,7 @@ impl UsagePage {
                     }
                 },
             ))
+            .child(self.export_control(theme, has_data, cx))
             .into_any_element()
     }
 
@@ -349,12 +308,14 @@ impl UsagePage {
 
         let entity = cx.entity();
         let range_open = self.menu() == Some(MenuKind::Range);
-        let range_chip = filters::chip(
+        let range_chip = filters::toolbar_chip(
             "usage-range-chip",
             range.label(),
             Some("icons/clock.svg"),
-            range.preset != RangePreset::Last7,
-            false,
+            filters::ChipState {
+                applied: range.preset != RangePreset::Last7,
+                open: range_open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| page.toggle_menu(MenuKind::Range, window, cx));
@@ -470,12 +431,14 @@ impl UsagePage {
             many => tr!("usage.n_selected", count = many.len()),
         };
         let entity = cx.entity();
-        let chip = filters::chip(
+        let chip = filters::toolbar_chip(
             "usage-model",
             label,
             Some("icons/filter.svg"),
-            !chosen.is_empty(),
-            false,
+            filters::ChipState {
+                applied: !chosen.is_empty(),
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| page.toggle_menu(kind, window, cx));
@@ -514,12 +477,14 @@ impl UsagePage {
         };
         let open = self.menu() == Some(MenuKind::MoreFilters);
         let entity = cx.entity();
-        let chip = filters::chip(
+        let chip = filters::toolbar_chip(
             "usage-more-filters",
             label,
             Some("icons/plus.svg"),
-            active > 0,
-            false,
+            filters::ChipState {
+                applied: active > 0,
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -561,12 +526,14 @@ impl UsagePage {
                 .map(|option| option.label.clone())
         });
         let entity = cx.entity();
-        let chip = filters::chip(
+        let chip = filters::toolbar_chip(
             id,
             label,
             Some("icons/filter.svg"),
-            !selected.is_empty(),
-            false,
+            filters::ChipState {
+                applied: !selected.is_empty(),
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| page.toggle_menu(kind, window, cx));
@@ -809,22 +776,24 @@ impl UsagePage {
             return self.empty_store_state(theme, index.unreadable_files);
         }
 
-        let skip_list = std::env::var("ORBIT_USAGE_SKIP").unwrap_or_default();
-        let skip = |name: &str| skip_list.split(',').any(|n| n == name);
         // Keep the record explorer close to the chart it explains.
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(DynamicSpacing::Base20.px(&theme))
-            // DEBUG-PERF (temporary): drop sections named in ORBIT_USAGE_SKIP.
-            .when(!skip("activity"), |d| d.child(self.activity_section(snapshot, theme, cx)))
-            .when(!skip("summary"), |d| d.child(self.overview_stats(snapshot, theme)))
-            .when(!skip("details"), |d| d.child(self.details_section(snapshot, theme, window, cx)))
-            .when(!skip("summary"), |d| d.child(self.summary_card(snapshot, theme, kpi_cols, cx)))
-            .when(!skip("spotlight"), |d| d.children(self.spotlight_section(theme, kpi_cols < 4, cx)))
-            .when(!skip("breakdown"), |d| d.child(self.breakdown_section(snapshot, theme, if kpi_cols >= 4 { 4 } else { 2 }, cx)))
-            .when(!skip("daily"), |d| d.child(self.daily_section(snapshot, theme, cx)))
+            .child(self.activity_section(snapshot, theme, cx))
+            .child(self.overview_stats(snapshot, theme))
+            .child(self.details_section(snapshot, theme, window, cx))
+            .child(self.summary_card(snapshot, theme, kpi_cols, cx))
+            .children(self.spotlight_section(theme, kpi_cols < 4, cx))
+            .child(self.breakdown_section(
+                snapshot,
+                theme,
+                if kpi_cols >= 4 { 4 } else { 2 },
+                cx,
+            ))
+            .child(self.daily_section(snapshot, theme, cx))
             .into_any_element()
     }
 
@@ -2083,7 +2052,6 @@ impl UsagePage {
                 |option| option.label(),
                 |option| option.as_str(),
                 |option| option.available(&snapshot.summary),
-                true,
                 theme,
                 {
                     let entity = page.clone();
@@ -2102,8 +2070,8 @@ impl UsagePage {
             .gap(DynamicSpacing::Base08.px(&theme))
             .child(
                 div()
-                    .text_size(TextSize::Large.px(&theme))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(TextSize::Default.px(&theme))
+                    .text_color(theme.text_muted)
                     .child(metric.label()),
             )
             .child(div().ml_auto().child(metric_tabs(
@@ -2160,8 +2128,8 @@ impl UsagePage {
             .child(
                 div()
                     .text_color(theme.text_primary)
-                    .text_size(theme.ui_px(36.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(theme.ui_px(28.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(crate::ui::text::number("trend", value)),
             )
             .children(comparison);
@@ -2186,7 +2154,6 @@ impl UsagePage {
                 |choice| choice.label(),
                 |choice| choice.as_str(),
                 |choice| choice.available(&snapshot.latency),
-                true,
                 theme,
                 {
                     let entity = cx.entity();
@@ -2231,7 +2198,6 @@ impl UsagePage {
                             |style| style.label(),
                             |style| style.as_str(),
                             |_| true,
-                            true,
                             theme,
                             {
                                 let entity = cx.entity();
@@ -2367,12 +2333,12 @@ impl UsagePage {
             .and_then(|(highlight, index)| highlight.label(index));
         let open = self.menu() == Some(MenuKind::TrendHighlight);
         let entity = cx.entity();
-        let chip = filters::chip(
+        let chip = filters::optional_chip(
             "usage-highlight-chip",
-            current.clone().unwrap_or_else(|| tr!("usage.highlight")),
-            Some("icons/chart-analysis.svg"),
-            current.is_some(),
-            true,
+            current,
+            tr!("usage.highlight"),
+            "icons/chart-analysis.svg",
+            open,
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -2524,8 +2490,10 @@ impl UsagePage {
             "usage-bucket-columns-chip",
             tr!("usage.columns"),
             None,
-            !self.bucket_hidden_columns().is_empty(),
-            true,
+            filters::ChipState {
+                applied: !self.bucket_hidden_columns().is_empty(),
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -2597,8 +2565,10 @@ impl UsagePage {
             "usage-bucket-page-size-chip",
             result.page_size.to_string(),
             None,
-            false,
-            true,
+            filters::ChipState {
+                open: size_open,
+                ..Default::default()
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -2637,8 +2607,10 @@ impl UsagePage {
             "usage-failure-columns-chip",
             tr!("usage.columns"),
             None,
-            !self.failure_hidden_columns().is_empty(),
-            true,
+            filters::ChipState {
+                applied: !self.failure_hidden_columns().is_empty(),
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -2701,8 +2673,10 @@ impl UsagePage {
             "usage-failure-page-size-chip",
             result.page_size.to_string(),
             None,
-            false,
-            true,
+            filters::ChipState {
+                open: size_open,
+                ..Default::default()
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -2812,7 +2786,6 @@ impl UsagePage {
             |choice| choice.label(),
             |choice| choice.as_str(),
             |_| true,
-            true,
             theme,
             {
                 let entity = cx.entity();
@@ -2926,8 +2899,10 @@ impl UsagePage {
             "usage-breakdown-columns-chip",
             tr!("usage.columns"),
             None,
-            !self.breakdown_hidden_columns().is_empty(),
-            true,
+            filters::ChipState {
+                applied: !self.breakdown_hidden_columns().is_empty(),
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -3024,8 +2999,10 @@ impl UsagePage {
             "usage-breakdown-page-size-chip",
             page_size.to_string(),
             None,
-            false,
-            true,
+            filters::ChipState {
+                open: size_open,
+                ..Default::default()
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -3397,7 +3374,7 @@ impl UsagePage {
                     theme,
                     reduced_motion,
                 )
-                .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tooltip.clone())).into())
+                .tip(tooltip)
                 .into_any_element()
             })
             .collect();
@@ -3530,47 +3507,17 @@ impl UsagePage {
                     DetailTab::Daily => None,
                     DetailTab::Failures => Some(snapshot.errors.rows.len()),
                 };
-                let label = div()
-                    .flex()
-                    .items_center()
-                    .gap(DynamicSpacing::Base06.px(&theme))
-                    .text_size(TextSize::Default.px(&theme))
-                    .text_color(if active {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    })
-                    .when(active, |label| label.font_weight(FontWeight::MEDIUM))
-                    .child(choice.label())
-                    .children(count.map(|count| {
-                        div()
-                            .font(num_font())
-                            .text_size(TextSize::Small.px(&theme))
-                            .text_color(theme.text_muted)
-                            .child(crate::ui::text::number("detail-count", format::count(count as u64)))
-                    }));
-                let entity = cx.entity();
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(DynamicSpacing::Base04.px(&theme))
-                    .child(
-                        Button::new(
-                            format!("usage-detail-tab-{}", choice.as_str()),
-                            ButtonVariant::Ghost,
-                        )
-                        .leading(label)
-                        .on_click(&theme, move |_, _, cx| {
-                            entity.update(cx, |page, cx| page.set_detail_tab(choice, cx));
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(2.))
-                            .when(active, |line| line.bg(theme.text_primary)),
-                    )
+                crate::ui::tab::Tab::new(
+                    ElementId::Name(format!("usage-detail-tab-{}", choice.as_str()).into()),
+                    choice.label(),
+                )
+                .size(ButtonSize::Medium)
+                .active(active)
+                .count(count.unwrap_or(0))
+                .render(&theme)
+                .on_click(cx.listener(move |page, _: &gpui::ClickEvent, _, cx| {
+                    page.set_detail_tab(choice, cx);
+                }))
             }));
         // Tabs lead and the table's own controls trail, on one row — the
         // reference layout for a filterable list.
@@ -3699,15 +3646,14 @@ impl UsagePage {
             }
         };
 
-        use crate::ui::style::surface::SurfaceExt;
         div()
             .id("usage-details")
             .w_full()
             .flex_none()
             .flex()
             .flex_col()
-            .board_surface(&theme, theme.surface_elevated)
-            .p(DynamicSpacing::Base12.px(&theme))
+            // On the page itself: the table brings its own frame, and a card
+            // around a card says nothing.
             .gap(DynamicSpacing::Base08.px(&theme))
             .child(content)
             .child(
@@ -4331,8 +4277,10 @@ impl UsagePage {
             "usage-columns-chip",
             tr!("usage.columns"),
             None,
-            !self.hidden_columns().is_empty(),
-            true,
+            filters::ChipState {
+                applied: !self.hidden_columns().is_empty(),
+                open,
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -4424,8 +4372,10 @@ impl UsagePage {
             "usage-page-size-chip",
             result.page_size.to_string(),
             None,
-            false,
-            true,
+            filters::ChipState {
+                open: size_open,
+                ..Default::default()
+            },
             theme,
             move |_, window, cx| {
                 entity.update(cx, |page, cx| {
@@ -4591,7 +4541,6 @@ fn open_session_cell(
                 SharedString::from(format!("usage-open-{session}")),
                 "icons/chevron-right.svg",
             )
-            .variant(IconButtonVariant::Ghost)
             .ink(theme.text_muted)
             .tip(tr!("usage.ctx_open_session"))
             .on_mouse_down(&theme, move |_, window, cx| {
@@ -4676,7 +4625,14 @@ fn session_context_menu(row: &SessionRow, theme: Theme, page: Entity<UsagePage>)
         }
     }));
 
-    anchored_menu(Anchor::TopLeft, gpui::point(gpui::px(0.), gpui::px(0.)), context_menu_shell(theme, page, items))
+    row_menu(
+        None,
+        Anchor::TopLeft,
+        gpui::px(0.),
+        context_menu_shell(theme, page, items),
+        "usage-row-menu-in",
+        &theme,
+    )
 }
 
 /// The menu shell, on the branch selector's picker metrics
@@ -4733,12 +4689,9 @@ type SegmentPick<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 /// from the button tokens ([`button_frame`] at [`ButtonSize::Medium`]), so the
 /// group lines up with the page's chips and buttons.
 ///
-/// `inset` picks the resting fill for the surface the group sits on, exactly as
-/// [`filters::chip`] does: `surface_elevated` on the canvas, `background` inside a raised
-/// card so the inactive segments read as recessed wells instead of vanishing
-/// into the card. `enabled` keeps a segment that has no data yet visible but
-/// inert — the chart's metric switcher dims a metric it cannot plot rather
-/// than dropping it and reflowing the group.
+/// `enabled` keeps a segment that has no data yet visible but inert: the
+/// chart's metric switcher dims a metric it cannot plot rather than dropping
+/// it and reflowing the group.
 #[allow(clippy::too_many_arguments)]
 fn segmented<T, L>(
     prefix: &'static str,
@@ -4747,7 +4700,6 @@ fn segmented<T, L>(
     label: impl Fn(T) -> L,
     key: impl Fn(T) -> &'static str,
     enabled: impl Fn(T) -> bool,
-    inset: bool,
     theme: Theme,
     on_pick: impl Fn(T, &mut Window, &mut App) + 'static,
 ) -> AnyElement
@@ -4758,7 +4710,7 @@ where
     let on_pick: SegmentPick<T> = Rc::new(on_pick);
     // A metric with no source data stays visible but disabled, so the group
     // keeps its shape as availability changes.
-    let mut group = ButtonGroup::new(SegmentFill::Active).inset(inset);
+    let mut group = ButtonGroup::new();
     for option in options.iter().copied() {
         let handler = on_pick.clone();
         group = group
@@ -4837,8 +4789,16 @@ fn table_pager(
         let on_page = on_page.clone();
         // Bespoke: a pager step sharing the bordered square of the page
         // numbers beside it, not a toolbar icon button.
-        let frame = icon_button_frame(div(), &theme, ButtonSize::Medium)
-            .id(SharedString::from(format!("{id}-{key}")))
+        let frame = icon_button_frame(
+            div().id(SharedString::from(format!("{id}-{key}"))),
+            &theme,
+            ButtonSize::Medium,
+        )
+            .tip(if key == "prev" {
+                tr!("usage.previous")
+            } else {
+                tr!("usage.next")
+            })
             .border_1()
             .border_color(theme.hairline())
             .when(enabled, |button| {
@@ -4881,8 +4841,13 @@ fn table_pager(
                 .child("…")
                 .into_any_element(),
             // Bespoke: the current page — an inert marker in the pager (the other pages are buttons).
-            Some(page) if page == current => button_frame(div(), &theme, ButtonSize::Medium)
-                .id(SharedString::from(format!("{id}-page-{ix}")))
+            Some(page) if page == current => button_frame(
+                div().id(SharedString::from(format!("{id}-page-{ix}"))),
+                &theme,
+                ButtonSize::Medium,
+            )
+                .aria_selected(true)
+                .a11y_disabled(true)
                 .min_w(square)
                 .justify_center()
                 .border_1()
@@ -5054,8 +5019,7 @@ fn rank_tile(
         // A first appearance is a status word, so it takes the quiet tag.
         RowChange::New => Badge::new(
             tr!("usage.rank_new"),
-            theme.text_secondary,
-            BadgeFill::Solid(theme.overlay),
+            Tone::Neutral,
         )
         .render(&theme)
         .into_any_element(),
@@ -5231,7 +5195,6 @@ fn legend_bar(
         fraction as f32,
         fill,
         ProgressSize::Small,
-        ProgressTrack::Solid,
         (!reduced_motion).then(|| ElementId::Name(format!("{id}-reveal").into())),
     )
 }

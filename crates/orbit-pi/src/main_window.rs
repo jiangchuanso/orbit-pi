@@ -120,9 +120,11 @@ pub fn open(cx: &mut App) {
     cx.default_global::<Shell>().opening = true;
     let app = shell(cx);
 
-    // Keep the window usable when shrunk: sidebar (min 200px) + a
-    // readable transcript + the composer.
-    let min_size = size(px(960.), px(640.));
+    // Below this the zones have nothing left to give (`app/window_fit.rs`).
+    let min_size = size(
+        px(crate::app::window_fit::MIN_W),
+        px(crate::app::window_fit::MIN_H),
+    );
     let (window_bounds, display_id, opened_as) = initial_bounds(min_size, cx);
     let opening = cx.open_window(
         WindowOptions {
@@ -160,6 +162,7 @@ pub fn open(cx: &mut App) {
                 eprintln!("perf: frame sampler ready — \u{2318}\u{2325}P starts a capture");
                 crate::perf::note_launch();
                 crate::perf::start_from_env(window);
+                crate::app::perf_script::start_from_env(&app, window, cx);
             }
 
             app
@@ -367,7 +370,7 @@ fn spawn_heartbeat(cx: &mut App, app: &Entity<OrbitApp>) {
                 // an unchanged reading costs nothing (the backend compares
                 // before touching AppKit).
                 tray::set_status(app.menu_bar_status().as_deref(), app.menu_bar_fraction());
-                app.check_quota_alerts();
+                app.check_quota_alerts(cx);
                 Beat {
                     on_screen,
                     any: on_screen || app.background_run_live(),

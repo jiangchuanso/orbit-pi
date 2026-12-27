@@ -9,8 +9,8 @@
 //! answers the request.
 
 use gpui::{
-    div, prelude::FluentBuilder, px, ElementId, FontWeight, InteractiveElement, ParentElement,
-    SharedString, Styled,
+    div, prelude::FluentBuilder, px, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Role, SharedString, StatefulInteractiveElement, Styled,
 };
 
 use crate::motion::{Lift, LiftExt, Lifted};
@@ -18,6 +18,8 @@ use crate::theme::{
     tokens::{IconSize, Radius, TextSize},
     Theme,
 };
+use crate::theme::Tone;
+use crate::ui::a11y::toggled;
 use crate::ui::chip::Badge;
 use crate::ui::icon::icon;
 
@@ -141,7 +143,7 @@ impl ChoiceRow {
                     .debug_selector(|| "choice-recommended".to_string())
                     .flex_none()
                     .child(
-                        Badge::accent(tr!("ask.recommended"), theme)
+                        Badge::new(tr!("ask.recommended"), Tone::Accent)
                             .leading(icon(
                                 "icons/star.svg",
                                 IconSize::Indicator.px(theme),
@@ -170,8 +172,14 @@ impl ChoiceRow {
             );
         }
 
+        let role = match self.mark {
+            ChoiceMark::Radio(_) => Role::RadioButton,
+            ChoiceMark::Check(_) => Role::CheckBox,
+        };
         div()
             .id(self.id)
+            .role(role)
+            .aria_toggled(toggled(chosen))
             .w_full()
             .min_w_0()
             .px(px(10.))
@@ -196,46 +204,43 @@ impl ChoiceRow {
     }
 }
 
-/// The drawn radio / check mark. Accent only when on, so an unanswered card
-/// stays quiet and the chosen row is found at a glance.
+/// The drawn radio / check mark: an edge when off, filled when on, so the
+/// chosen row is found at a glance.
 fn mark(mark: ChoiceMark, theme: &Theme) -> gpui::Div {
-    let size = theme.ui_px(16.);
-    match mark {
-        ChoiceMark::Radio(on) => div()
-            .size(size)
-            .flex_none()
+    let (on, radio) = match mark {
+        ChoiceMark::Radio(on) => (on, true),
+        ChoiceMark::Check(on) => (on, false),
+    };
+    let glyph = if radio {
+        div()
+            .size(theme.ui_px(6.))
             .rounded_full()
-            .border_1()
-            .border_color(if on { theme.accent } else { theme.border_strong })
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(on, |ring| {
-                ring.child(
-                    div()
-                        .size(theme.ui_px(8.))
-                        .rounded_full()
-                        .bg(theme.accent),
-                )
-            }),
-        ChoiceMark::Check(on) => div()
-            .size(size)
-            .flex_none()
-            .rounded(Radius::Small.px(theme))
-            .border_1()
-            .border_color(if on { theme.accent } else { theme.border_strong })
-            .when(on, |square| square.bg(theme.accent))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(on, |square| {
-                square.child(icon(
-                    "icons/check.svg",
-                    IconSize::Indicator.px(theme),
-                    theme.accent_fg,
-                ))
-            }),
-    }
+            .bg(theme.accent_fg)
+            .into_any_element()
+    } else {
+        icon(
+            "icons/check.svg",
+            IconSize::Indicator.px(theme),
+            theme.accent_fg,
+        )
+        .into_any_element()
+    };
+    div()
+        .size(theme.ui_px(16.))
+        .flex_none()
+        .map(|mark| {
+            if radio {
+                mark.rounded_full()
+            } else {
+                mark.rounded(Radius::Small.px(theme))
+            }
+        })
+        .border_1()
+        .border_color(if on { theme.accent } else { theme.border_control() })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |mark| mark.bg(theme.accent).child(glyph))
 }
 
 #[cfg(test)]

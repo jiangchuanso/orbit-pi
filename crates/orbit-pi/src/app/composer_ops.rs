@@ -1,4 +1,6 @@
 use super::*;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use crate::ui::a11y::announcer;
 use crate::ui::chip::FileChip;
 use crate::ui::button::{Button, ButtonVariant};
 use crate::theme::tokens::{
@@ -6,6 +8,15 @@ use crate::theme::tokens::{
 };
 use crate::ui::popover::{popover_list, PopoverExt};
 use crate::ui::prelude::*;
+
+/// How often the Fast switch is checked against the file that sets it.
+pub(super) const FAST_MODE_SYNC: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A look at that file: when, and the answer until it is taken.
+pub(crate) struct FastRead {
+    pub(super) asked: Instant,
+    answer: Option<Receiver<bool>>,
+}
 
 /// Why the completion gate was invoked. The gate behaves the same either way
 /// for a completion that changes the text; they differ only when accepting
@@ -30,6 +41,8 @@ pub(super) struct ComposerChrome {
     ready: bool,
     /// The draft holds characters, so the follow-up chips step aside.
     typed: bool,
+    /// The draft is a shell command, and whether the model would see it.
+    shell: Option<bool>,
     /// The slash/`@` menu, and what it was ranked for.
     menu_open: bool,
     menu_trigger: Option<(TriggerKind, String)>,
@@ -252,16 +265,7 @@ impl OrbitApp {
     /// drops the draft instead of parking a blank one. Call before leaving a
     /// session for another.
     pub(super) fn save_composer_draft(&mut self, cx: &mut Context<Self>) {
-        self.drain_pasted_files(cx);
-        self.drain_pasted_images(cx);
-        self.drain_pasted_texts(cx);
-        let draft = ComposerDraft {
-            text: self.input.read(cx).text(),
-            attachments: std::mem::take(&mut self.attachments),
-            files: std::mem::take(&mut self.files),
-            pasted_texts: std::mem::take(&mut self.pasted_texts),
-            annotations: std::mem::take(&mut self.annotations),
-        };
+        let draft = self.take_composer_draft(cx);
         let draft = (!draft.is_empty()).then_some(draft);
         match self
             .current_session_path
@@ -276,7 +280,27 @@ impl OrbitApp {
                     self.drafts.remove(&path);
                 }
             },
-            None => self.new_task_draft = draft,
+            // A session pi has not named yet has no slot of its own. An empty
+            // composer there must not wipe the page's draft.
+            None if draft.is_some() || self.composer_is_new_task => self.new_task_draft = draft,
+            None => {}
+        }
+    }
+
+    /// Everything unsent, leaving only the typed text on screen: the caller
+    /// replaces it.
+    pub(super) fn take_composer_draft(&mut self, cx: &mut Context<Self>) -> ComposerDraft {
+        self.drain_pasted_files(cx);
+        self.drain_pasted_images(cx);
+        self.drain_pasted_texts(cx);
+        self.hold_open_comment(cx);
+        ComposerDraft {
+            text: self.input.read(cx).text(),
+            attachments: std::mem::take(&mut self.attachments),
+            files: std::mem::take(&mut self.files),
+            pasted_texts: std::mem::take(&mut self.pasted_texts),
+            annotations: std::mem::take(&mut self.annotations),
+            review_drafts: std::mem::take(&mut self.review_drafts),
         }
     }
 
@@ -289,12 +313,22 @@ impl OrbitApp {
             Some(path) => self.drafts.remove(path),
             None => self.new_task_draft.take(),
         };
+        self.load_composer_draft(draft, cx);
+    }
+
+    /// Show `draft`, or an empty composer.
+    pub(super) fn load_composer_draft(
+        &mut self,
+        draft: Option<ComposerDraft>,
+        cx: &mut Context<Self>,
+    ) {
         match draft {
             Some(draft) => {
                 self.attachments = draft.attachments;
                 self.files = draft.files;
                 self.pasted_texts = draft.pasted_texts;
                 self.annotations = draft.annotations;
+                self.review_drafts = draft.review_drafts;
                 self.input
                     .update(cx, |input, cx| input.set_text(draft.text, cx));
             }
@@ -303,6 +337,7 @@ impl OrbitApp {
                 self.files.clear();
                 self.pasted_texts.clear();
                 self.annotations.clear();
+                self.review_drafts.clear();
                 self.input.update(cx, |input, cx| input.clear(cx));
             }
         }
@@ -318,6 +353,21 @@ impl OrbitApp {
     pub(super) fn swap_to_new_task_draft(&mut self, cx: &mut Context<Self>) {
         self.save_composer_draft(cx);
         self.restore_composer_draft(None, cx);
+    }
+
+    /// The New Task page turned out to be a session after all (an SSH one being
+    /// resumed): put the page's draft back in its slot and load the session's.
+    /// Call before `current_session_path` changes. Without a `path` pi has yet
+    /// to name the session, so it starts with an empty composer.
+    pub(super) fn swap_to_session_draft(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
+        self.save_composer_draft(cx);
+        match path {
+            Some(path) => self.restore_composer_draft(Some(path), cx),
+            None => {
+                self.composer_is_new_task = false;
+                self.load_composer_draft(None, cx);
+            }
+        }
     }
 
     /// What the app-level composer chrome reads out of an edit: the send
@@ -341,6 +391,7 @@ impl OrbitApp {
             ready: !draft.trim().is_empty() || slots > 0,
             // The follow-up chips step aside once the box holds any character.
             typed: !draft.is_empty(),
+            shell: super::shell_run::ShellCommand::parse(&draft).map(|shell| shell.excluded),
             menu_open: menu.open,
             menu_trigger: input.active_trigger().map(|t| (t.kind, t.query)),
             menu_count: menu.count,
@@ -498,8 +549,13 @@ impl OrbitApp {
         // Rows are one fixed height, so the list is exactly tall enough for
         // the `AUTOCOMPLETE_LIMIT` entries it ever shows.
         let row_h = picker::entry_height(&theme);
+        let highlight = match &entries[highlighted] {
+            AcEntry::Command { name, .. } => format!("/{name}"),
+            AcEntry::File { path } => path.clone(),
+        };
         let mut list = div()
             .id("ac-list")
+            .child(announcer("ac-highlight", highlight))
             .w_full()
             .max_h(row_h * AUTOCOMPLETE_LIMIT as f32)
             .overflow_y_scroll()
@@ -573,7 +629,7 @@ impl OrbitApp {
                         .child(
                             div()
                                 .flex_none()
-                                .max_w(px(CONTENT_MAX_W / 2.))
+                                .max_w(px(AUTOCOMPLETE_MAX_W / 2.))
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if selected {
@@ -614,7 +670,7 @@ impl OrbitApp {
         }
         // Full width of the chat box, so long paths are never cut.
         let popup = popover_list(div(), &theme)
-            .w(px(CONTENT_MAX_W))
+            .w(px(AUTOCOMPLETE_MAX_W))
             .overflow_hidden()
             .dismiss_on_outside(cx.listener(Self::on_autocomplete_outside_down))
             .child(list);
@@ -1229,22 +1285,134 @@ impl OrbitApp {
         // A manual choice supersedes the session-birth default push. The push
         // itself sends `SetModel` directly so it doesn't disarm itself.
         self.default_model_armed = false;
-        self.send(
+        let level = self.level_to_restore(&provider, &id);
+        let to = (provider.clone(), id.clone());
+        let request = self.send_tracked(
             CommandBody::SetModel {
                 model_id: id,
                 provider,
             },
             "set_model",
         );
+        self.model_switch = request.map(|awaiting| ModelSwitch {
+            awaiting,
+            to,
+            level,
+        });
         cx.notify();
+    }
+
+    /// The level to put back after pi switches to a model, since pi starts every
+    /// switch at the level in its settings. The active model keeps the level it
+    /// has; another gets the one last used on it, or Orbit's own default when it
+    /// is the default model. `None` leaves it to pi, as does a level the model
+    /// no longer has.
+    fn level_to_restore(&self, provider: &str, id: &str) -> Option<String> {
+        let settled = self.model_switch.is_none();
+        let level = if settled && self.model_provider == provider && self.model_id == id {
+            Some(self.thinking_label.clone())
+        } else {
+            crate::last_thinking::last(provider, id).or_else(|| {
+                self.default_model_entry()
+                    .filter(|model| model.provider == provider && model.id == id)
+                    .and_then(|_| self.session_default.thinking.clone())
+            })
+        }?;
+        self.available_models
+            .iter()
+            .find(|model| model.provider == provider && model.id == id)
+            .filter(|model| model.thinking_levels.contains(&level))
+            .map(|_| level)
+    }
+
+    /// The person used the active model at the level on screen.
+    pub(super) fn note_thinking_used(&self) {
+        if self.can_choose_thinking() && self.model_switch.is_none() {
+            crate::last_thinking::note(
+                &self.model_provider,
+                &self.model_id,
+                &self.thinking_label,
+            );
+        }
+    }
+
+    /// Step to the next model the picker offers, which leaves out the ones
+    /// turned off in Settings; pi does not know about those. Like the picker,
+    /// only between turns.
+    pub(super) fn on_cycle_model(
+        &mut self,
+        _: &crate::CycleModel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.available_models.is_empty()
+            || self.is_running()
+            || self.rewind_transition_pending(cx)
+        {
+            return;
+        }
+        let models = self.picker_models();
+        let current = models
+            .iter()
+            .position(|model| model.provider == self.model_provider && model.id == self.model_id);
+        let next = current.map_or(0, |at| (at + 1) % models.len());
+        let Some(model) = models.get(next).filter(|_| current != Some(next)) else {
+            self.toast_info(tr!("pickers.only_one_model"));
+            cx.notify();
+            return;
+        };
+        let (id, provider) = (model.id.clone(), model.provider.clone());
+        let name = model.name.clone();
+        self.set_model(id.clone(), provider.clone(), cx);
+        // Name it now, so a second press before pi answers steps on from here.
+        // pi's state follows the reply, also when it refuses.
+        self.model_label = name;
+        self.model_id = id;
+        self.model_provider = provider;
+    }
+
+    /// Step to the model's next thinking level.
+    pub(super) fn on_cycle_thinking(
+        &mut self,
+        _: &crate::CycleThinking,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_choose_thinking()
+            || self.is_running()
+            || self.rewind_transition_pending(cx)
+        {
+            return;
+        }
+        self.supersede_thinking_level();
+        self.send(CommandBody::CycleThinkingLevel, "cycle_thinking_level");
+        cx.notify();
+    }
+
+    /// The person is choosing a level: neither the session's default nor the
+    /// level a model switch would put back may come after it.
+    fn supersede_thinking_level(&mut self) {
+        self.default_model_armed = false;
+        if let Some(switch) = &mut self.model_switch {
+            switch.level = None;
+        }
+    }
+
+    /// Remember a level picked by hand, for the model it is on.
+    pub(super) fn note_thinking_picked(&self, level: &str) {
+        let (provider, id) = match &self.model_switch {
+            Some(ModelSwitch { to, .. }) => (&to.0, &to.1),
+            None => (&self.model_provider, &self.model_id),
+        };
+        crate::last_thinking::note(provider, id, level);
     }
 
     pub(super) fn set_thinking_level(&mut self, level: String, cx: &mut Context<Self>) {
         if self.rewind_transition_pending(cx) {
             return;
         }
-        // A manual level choice likewise supersedes the pending default.
-        self.default_model_armed = false;
+        self.supersede_thinking_level();
+        self.note_thinking_picked(&level);
         self.send(
             CommandBody::SetThinkingLevel { level },
             "set_thinking_level",
@@ -1501,6 +1669,116 @@ impl OrbitApp {
             self.set_status(tr!("workflow.mode_set", mode = mode.label()));
         }
         cx.notify();
+    }
+
+    // ── fast mode (per session; the fast mode extension's setting) ────
+
+    /// What fast mode costs on the active model, or `None` where it could not
+    /// take effect: another provider's model, a host without the extension, or
+    /// an extension that was not installed. One rule for the switch and the
+    /// palette row.
+    pub(super) fn fast_rate(&self) -> Option<crate::fast_mode::FastRate> {
+        if self.remote.is_some() || !self.extensions.has_fast_mode() {
+            return None;
+        }
+        crate::fast_mode::FastRate::of(&self.model_provider, &self.model_id)
+    }
+
+    /// Turn fast mode on or off for this session. The extension reads the store
+    /// on every request, so a run in flight changes speed at its next one.
+    pub(super) fn toggle_fast_mode(&mut self, cx: &mut Context<Self>) {
+        if self.fast_rate().is_none() {
+            return;
+        }
+        let on = !self.fast_mode;
+        match self.session_id.clone() {
+            Some(id) => self.save_fast_mode(&id, on),
+            None => self.fast_pending = on,
+        }
+        self.fast_mode = on;
+        self.announce_fast_mode();
+        cx.notify();
+    }
+
+    /// Heartbeat: keep the switch on what is really being sent. The extension
+    /// reads the store on every request, and anything running as the user can
+    /// write it (another Orbit window, or the agent), so a setting read once
+    /// could show off while requests are billed at the fast rate. A save that
+    /// failed is reported here, and the read after it puts the switch back.
+    pub(super) fn tick_fast_mode(&mut self, cx: &mut Context<Self>) {
+        let mut failed = Vec::new();
+        self.fast_saves.retain(|save| match save.try_recv() {
+            Ok(saved) => {
+                failed.extend(saved.err());
+                false
+            }
+            Err(error) => error == TryRecvError::Empty,
+        });
+        for error in failed {
+            self.toast_error(error);
+            cx.notify();
+        }
+        if let Some(read) = &mut self.fast_sync {
+            match read.answer.as_ref().map(Receiver::try_recv) {
+                Some(Err(TryRecvError::Empty)) => return,
+                Some(Ok(on)) => {
+                    read.answer = None;
+                    if self.fast_mode != on {
+                        self.fast_mode = on;
+                        if self.fast_known && self.fast_rate().is_some() {
+                            self.announce_fast_mode();
+                        }
+                        cx.notify();
+                    }
+                    self.fast_known = true;
+                }
+                _ => {}
+            }
+            if self
+                .fast_sync
+                .as_ref()
+                .is_some_and(|read| read.asked.elapsed() < FAST_MODE_SYNC)
+            {
+                return;
+            }
+        }
+        self.fast_sync = None;
+        if self.fast_rate().is_some() {
+            self.read_fast_mode();
+        }
+    }
+
+    pub(super) fn read_fast_mode(&mut self) {
+        self.fast_sync = self.session_id.as_deref().map(|id| FastRead {
+            asked: Instant::now(),
+            answer: Some(crate::fast_mode::load(id)),
+        });
+    }
+
+    fn announce_fast_mode(&mut self) {
+        self.set_status(if self.fast_mode {
+            tr!("fast_mode.on")
+        } else {
+            tr!("fast_mode.off")
+        });
+    }
+
+    pub(super) fn save_fast_mode(&mut self, session_id: &str, on: bool) {
+        // An answer still on its way is from before this.
+        self.fast_sync = None;
+        self.fast_known = true;
+        self.fast_saves.push(crate::fast_mode::save(session_id, on));
+    }
+
+    /// The session on screen is another one, whose id pi has yet to give. What
+    /// was chosen for the one before, and not saved, does not carry over.
+    pub(super) fn forget_session_modes(&mut self) {
+        self.workflow_pending = None;
+        self.workflow_mode = WorkflowMode::default();
+        self.fast_pending = false;
+        self.fast_mode = false;
+        self.fast_known = false;
+        self.fast_sync = None;
     }
 
     /// Drop workflow-store entries for sessions that no longer exist, keeping

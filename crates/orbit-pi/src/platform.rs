@@ -202,9 +202,33 @@ pub fn os_uses_24h_clock() -> bool {
     .is_some_and(|format| !format.to_string().contains('a'))
 }
 
-/// Elsewhere the time locale's region decides; without one (Windows sets no
-/// such variable) times read on the 24-hour clock until the reader picks.
-#[cfg(not(target_os = "macos"))]
+/// Windows writes the reader's short time format as a picture (`h:mm tt`),
+/// including their own change to it in Settings or Control Panel. If it can't
+/// be read, times read on the 24-hour clock until the reader picks.
+#[cfg(windows)]
+pub fn os_uses_24h_clock() -> bool {
+    use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SSHORTTIME};
+
+    // The longest time format Windows stores, with its terminating NUL.
+    let mut buffer = [0u16; 80];
+    // SAFETY: a null name asks for the current user's locale, and the call
+    // writes at most the length passed, which is the buffer's own.
+    let written = unsafe {
+        GetLocaleInfoEx(
+            std::ptr::null(),
+            LOCALE_SSHORTTIME,
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+        )
+    };
+    // The count includes the NUL; zero means the call failed.
+    let len = usize::try_from(written).unwrap_or(0).saturating_sub(1);
+    crate::clock::windows_format_uses_24h(&String::from_utf16_lossy(&buffer[..len]))
+}
+
+/// Elsewhere the time locale's region decides; without one times read on the
+/// 24-hour clock until the reader picks.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn os_uses_24h_clock() -> bool {
     let locale = ["LC_ALL", "LC_TIME", "LANG"]
         .into_iter()
@@ -913,7 +937,9 @@ pub fn open_path_default(path: &Path) {
 pub fn open_path_default(path: &Path) {
     // Windows has no `xdg-open`; the shell's default verb is the equivalent.
     #[cfg(target_os = "windows")]
-    let _ = shell_open(path.as_os_str());
+    if let Err(error) = shell_open(path.as_os_str()) {
+        eprintln!("Could not open {}: {error}", path.display());
+    }
     #[cfg(not(target_os = "windows"))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
 }
@@ -1020,8 +1046,44 @@ pub fn home_dir() -> PathBuf {
     home_dir_opt().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Tests get a scratch home: building an `OrbitApp` installs extensions and
+/// writes settings, which must never land in the developer's own `~/.orbit-pi`
+/// or `~/.pi`, and a test must not depend on what is saved there.
+#[cfg(test)]
+pub fn home_dir_opt() -> Option<PathBuf> {
+    // One home per process, not per thread: background threads read it too.
+    static HOME: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        const PREFIX: &str = "orbit-test-home-";
+        let temp = std::env::temp_dir();
+        // Nothing runs when the test process exits, so sweep earlier homes.
+        for entry in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+            let name = entry.file_name();
+            let owner = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(PREFIX)?.parse().ok());
+            // A test run may take longer than that, so its owner must be gone.
+            // Windows cannot tell and keeps them.
+            if old && owner.is_some_and(|pid| !crate::updater::process_may_be_alive(pid)) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let home = temp.join(format!("{PREFIX}{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("create the test home");
+        home
+    });
+    Some(HOME.clone())
+}
+
 /// [`home_dir`] when the platform gives one. `None` keeps a caller that would
 /// *write* there from writing to a relative path instead.
+#[cfg(not(test))]
 pub fn home_dir_opt() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(home));
@@ -1037,6 +1099,16 @@ pub fn home_dir_opt() -> Option<PathBuf> {
         }
         _ => None,
     }
+}
+
+/// The `pi` executable to run. Tests get a path that does not exist, unless
+/// they name a scripted one in `PI_BIN`: the installed pi would run with the
+/// developer's real home, sign-ins and MCP servers.
+pub fn pi_binary() -> String {
+    if cfg!(test) && std::env::var_os(orbit_rpc::PI_BIN_ENV).is_none() {
+        return "/nonexistent/orbit-test-pi".into();
+    }
+    orbit_rpc::pi_binary()
 }
 
 /// Platform-correct labels for the primary shortcut modifier.
@@ -1100,6 +1172,8 @@ pub mod shortcuts {
     pub const QUIT: &str = "secondary-q";
     pub const CHOOSE_MODEL: &str = "secondary-shift-m";
     pub const CHOOSE_THINKING: &str = "secondary-shift-t";
+    pub const CYCLE_MODEL: &str = "secondary-shift-i";
+    pub const CYCLE_THINKING: &str = "secondary-shift-l";
     pub const REVIEW_CHANGES: &str = "secondary-shift-r";
     pub const OPEN_GIT: &str = "secondary-shift-g";
     pub const SHORTCUT_HELP: &str = "secondary-/";
@@ -1109,6 +1183,27 @@ pub mod shortcuts {
     pub const NEWLINE: &str = "shift-enter";
     pub const ACCEPT: &str = "tab";
     pub const STOP: &str = "escape";
+    /// The model picker binds both keys on every platform; this is the one it
+    /// names, since a Mac laptop has no Delete key.
+    pub const REMOVE_RECENT: &str = if cfg!(target_os = "macos") {
+        "shift-backspace"
+    } else {
+        "shift-delete"
+    };
+
+    /// A chord's keys, modifiers first. `-` separates them and is a key too:
+    /// `secondary--` is ⌘ and `-`.
+    pub fn parts(chord: &str) -> Vec<&str> {
+        let (modifiers, minus) = match chord.strip_suffix('-') {
+            Some(modifiers) => (modifiers, Some("-")),
+            None => (chord, None),
+        };
+        modifiers
+            .split('-')
+            .filter(|part| !part.is_empty())
+            .chain(minus)
+            .collect()
+    }
 
     /// Render one canonical chord the way this platform labels it: macOS
     /// glyphs (`⌘⇧B`) or explicit names (`Ctrl+Shift+B`).
@@ -1119,7 +1214,7 @@ pub mod shortcuts {
         #[cfg(target_os = "macos")]
         {
             let mut out = String::new();
-            for part in chord.split('-') {
+            for part in parts(chord) {
                 match part {
                     "secondary" | "cmd" | "super" | "win" => out.push('⌘'),
                     "shift" => out.push('⇧'),
@@ -1133,19 +1228,20 @@ pub mod shortcuts {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let mut parts: Vec<String> = Vec::new();
-            for part in chord.split('-') {
+            let mut labels: Vec<String> = Vec::new();
+            for part in parts(chord) {
                 match part {
-                    "secondary" | "cmd" | "super" | "win" | "ctrl" | "control" => {
-                        parts.push("Ctrl".to_string())
+                    "secondary" | "ctrl" | "control" => labels.push("Ctrl".to_string()),
+                    "cmd" | "super" | "win" => {
+                        labels.push(if cfg!(windows) { "Win" } else { "Super" }.to_string())
                     }
-                    "shift" => parts.push("Shift".to_string()),
-                    "alt" => parts.push("Alt".to_string()),
-                    "fn" => parts.push("Fn".to_string()),
-                    key => parts.push(key_label_other(key)),
+                    "shift" => labels.push("Shift".to_string()),
+                    "alt" => labels.push("Alt".to_string()),
+                    "fn" => labels.push("Fn".to_string()),
+                    key => labels.push(key_label_other(key)),
                 }
             }
-            parts.join("+")
+            labels.join("+")
         }
     }
 
@@ -1172,6 +1268,9 @@ pub mod shortcuts {
             "{" => "⇧[".to_string(),
             "}" => "⇧]".to_string(),
             other if other.chars().count() == 1 => other.to_uppercase(),
+            other if other.starts_with('f') && other[1..].parse::<u8>().is_ok() => {
+                other.to_uppercase()
+            }
             other => other.to_string(),
         }
     }
@@ -1196,7 +1295,36 @@ pub mod shortcuts {
             "{" => "Shift+[".to_string(),
             "}" => "Shift+]".to_string(),
             other if other.chars().count() == 1 => other.to_uppercase(),
+            other if other.starts_with('f') && other[1..].parse::<u8>().is_ok() => {
+                other.to_uppercase()
+            }
             other => other.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn labels_keep_a_minus_key() {
+            assert_eq!(parts("secondary--"), ["secondary", "-"]);
+            assert_eq!(parts("-"), ["-"]);
+            assert_eq!(parts("secondary-shift-b"), ["secondary", "shift", "b"]);
+            let minus = if cfg!(target_os = "macos") { "⌘-" } else { "Ctrl+-" };
+            assert_eq!(label("secondary--"), minus);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[test]
+        fn the_super_key_is_not_called_ctrl() {
+            let name = if cfg!(windows) { "Win+J" } else { "Super+J" };
+            assert_eq!(label("cmd-j"), name);
+        }
+
+        #[test]
+        fn function_keys_are_named_as_on_the_keyboard() {
+            assert!(label("shift-f10").ends_with("F10"));
         }
     }
 }
@@ -1379,33 +1507,77 @@ pub fn open_url(url: &str) -> Result<(), String> {
         .map_err(|err| tr!("platform.browser_failed", error = err))
 }
 
-/// Open a URL or path with its registered handler through `ShellExecuteW`,
-/// which takes the target verbatim instead of reparsing it as a cmd.exe
-/// command line.
+/// Open a URL or path with its registered handler, without waiting for it.
+///
+/// The shell pumps window messages while it launches the handler. On the UI
+/// thread that delivers a paint to Orbit's window procedure while GPUI already
+/// holds the app borrowed for the click being handled, and the second borrow
+/// aborts the process (issue #261). So the call gets a thread of its own, and
+/// `Err` only means that thread could not start: the shell reports a missing
+/// handler to the user itself, and the failure is logged here.
 #[cfg(target_os = "windows")]
 fn shell_open(target: &std::ffi::OsStr) -> std::io::Result<()> {
+    run_shell_open(target, shell_execute)
+}
+
+/// Run `open` on `target` on a new thread and return at once.
+#[cfg(any(target_os = "windows", test))]
+fn run_shell_open(
+    target: &std::ffi::OsStr,
+    open: impl FnOnce(&std::ffi::OsStr) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    let target = target.to_os_string();
+    std::thread::Builder::new()
+        .name("shell-open".into())
+        .spawn(move || {
+            if let Err(error) = open(&target) {
+                eprintln!("Could not open {}: {error}", target.to_string_lossy());
+            }
+        })
+        .map(|_| ())
+}
+
+/// Hand `target` to the shell verbatim, rather than as a cmd.exe command line
+/// that would be parsed again. Blocks and pumps messages, so it must not run
+/// on the UI thread; see [`shell_open`].
+#[cfg(target_os = "windows")]
+fn shell_execute(target: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let target: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
-    // ShellExecute reports success as any value above 32.
-    if result as isize <= 32 {
-        return Err(std::io::Error::other(format!(
-            "ShellExecute failed (error {})",
-            result as isize
-        )));
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let target: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // This thread ends right after the call and has no message loop, so
+        // the shell must finish the launch before it returns.
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: `target` is NUL-terminated and outlives the call, `info` is a
+    // correctly sized struct whose other fields are optional, and COM is
+    // released on this same thread only if it was initialized here.
+    unsafe {
+        // Handlers can be COM shell extensions, some of which need an STA.
+        let com = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let result = if ShellExecuteExW(&mut info) == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        if com >= 0 {
+            CoUninitialize();
+        }
+        result
     }
-    Ok(())
 }
 
 /// Start a second instance of this build without waiting for it. Used by the
@@ -1547,7 +1719,15 @@ pub fn open_notification_settings() -> Result<(), String> {
     Err(tr!("platform.open_settings_failed"))
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Open Settings → System → Notifications, where Windows lists every app that
+/// has posted a banner.
+#[cfg(windows)]
+pub fn open_notification_settings() -> Result<(), String> {
+    shell_open(std::ffi::OsStr::new("ms-settings:notifications"))
+        .map_err(|_| tr!("platform.open_settings_failed"))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn open_notification_settings() -> Result<(), String> {
     Ok(())
 }
@@ -1906,10 +2086,11 @@ mod windows_chrome {
     }
 }
 
-/// Width the app's caption buttons occupy at the right of the header row —
-/// three 46px buttons, the metric Windows uses for its own. Headers that reach
-/// the window's right edge keep their content clear of it.
-pub const WINDOW_CONTROLS_W: f32 = 46. * 3.;
+/// Room a header that reaches the workspace card's right edge leaves for the
+/// app's caption buttons: their 10px margin, three 28px chips 8px apart
+/// (`ui::chrome::window_controls`), and a 16px lead that parts them from the
+/// app's own controls.
+pub const WINDOW_CONTROLS_W: f32 = 10. + 28. * 3. + 8. * 2. + 16.;
 
 /// Where AppKit puts the close button so the 14px traffic lights are centred on
 /// `header_center`, the header row's line measured from the window's top. 20px
@@ -1923,7 +2104,7 @@ pub fn traffic_light_position(header_center: gpui::Pixels) -> gpui::Point<gpui::
 /// The window's titlebar configuration.
 ///
 /// macOS gets the transparent titlebar the app draws its own controls into,
-/// with the traffic lights moved onto the sidebar's 44px row; Windows gets one
+/// with the traffic lights moved onto the sidebar's 48px row; Windows gets one
 /// too, because it paints its own caption buttons in that same row
 /// (`draws_window_controls`) and a system caption above them would
 /// double the header. That trade is deliberate: the app's buttons carry
@@ -1942,7 +2123,7 @@ pub fn titlebar_options() -> TitlebarOptions {
         appears_transparent: true,
         // The default density's header line; `OrbitApp` moves the lights when
         // the theme's gutter puts the row somewhere else.
-        traffic_light_position: Some(traffic_light_position(px(31.))),
+        traffic_light_position: Some(traffic_light_position(px(33.))),
     }
 }
 
@@ -2381,6 +2562,52 @@ fn macos_clipboard_png() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #261: the shell pumps messages while it opens a file, which must
+    /// never happen under the UI thread's click handler.
+    #[test]
+    fn shell_open_does_not_run_on_or_block_the_calling_thread() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (report, reported) = std::sync::mpsc::channel();
+        run_shell_open(std::ffi::OsStr::new("a b&c.txt"), move |target| {
+            // Held until the caller has returned, so a synchronous call fails.
+            let caller_returned = released
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+            let _ = report.send((
+                std::thread::current().id(),
+                target.to_os_string(),
+                caller_returned,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        let _ = release.send(());
+        let (thread, target, caller_returned) = reported
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(caller_returned, "the caller waited for the shell");
+        assert_ne!(thread, std::thread::current().id());
+        assert_eq!(target, "a b&c.txt");
+    }
+
+    #[test]
+    fn tests_never_resolve_the_real_home() {
+        let home = home_dir();
+        assert!(home.starts_with(std::env::temp_dir()), "{home:?}");
+        assert!(crate::pi_install::agent_dir().starts_with(&home));
+        assert!(crate::sessions::sessions_dir().starts_with(&home));
+        let elsewhere = std::thread::spawn(home_dir).join().unwrap();
+        assert_eq!(elsewhere, home, "background threads share it");
+    }
+
+    #[test]
+    fn tests_never_run_the_installed_pi() {
+        // The rewind tests rerun themselves with a scripted `PI_BIN`.
+        if std::env::var_os(orbit_rpc::PI_BIN_ENV).is_none() {
+            assert!(!Path::new(&pi_binary()).exists());
+        }
+    }
 
     #[cfg(unix)]
     #[test]

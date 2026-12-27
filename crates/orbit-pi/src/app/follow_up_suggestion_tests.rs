@@ -37,6 +37,8 @@ fn open_app(cx: &mut gpui::TestAppContext) -> (Entity<OrbitApp>, &mut gpui::Visu
             dependency.installed = true;
         }
         app.setup_open = false;
+        // Not the arrangement another test saved.
+        app.layout_restored = true;
         app.settings_open = false;
         app.suggestions.enabled = true;
         app.busy = false;
@@ -179,4 +181,27 @@ fn a_long_suggestion_wraps_inside_the_composer(cx: &mut gpui::TestAppContext) {
         cap.left() >= long.right(),
         "the keycap never covers the text"
     );
+}
+
+/// The offer was for an empty composer; a review draft waiting there is
+/// already the next message.
+#[gpui::test]
+fn a_review_draft_takes_the_suggestion_away(cx: &mut gpui::TestAppContext) {
+    use super::review_comments_ui::{DraftKind, ReviewDraft};
+
+    let (app, cx) = open_app(cx);
+    assert!(ghost(&app, cx).is_some());
+    app.update(cx, |app, cx| {
+        let draft = ReviewDraft {
+            id: "reply-r3f9aa1".into(),
+            kind: DraftKind::Reply {
+                thread: "r3f9aa1".into(),
+            },
+            body: "Still flickers.".into(),
+        };
+        assert!(app.save_review_draft(draft, cx));
+        app.sync_composer_placeholder(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(ghost(&app, cx), None);
 }

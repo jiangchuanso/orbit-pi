@@ -15,6 +15,7 @@ use crate::review::{self, LineKind};
 use crate::theme::tokens::{DynamicSpacing, IconSize, TextSize};
 use crate::theme::{self, Theme};
 use crate::ui::diff::{DiffGutter, DiffRow, DiffTone};
+use crate::ui::icon::disclosure_chevron;
 use crate::ui::prelude::{file_glyph, icon};
 
 /// Review diff row metrics, shared by every surface that paints rows.
@@ -36,6 +37,9 @@ pub fn render_file_header(
     nerd: Option<&SharedString>,
     dark: bool,
     collapsed: bool,
+    // The pinned copy of a header and the row in the list each keep their own
+    // caret, since both can be on screen at once.
+    sticky: bool,
     note: Option<&str>,
 ) -> Div {
     let fallback = icon(
@@ -56,14 +60,16 @@ pub fn render_file_header(
         .border_b_1()
         .border_color(theme.hairline())
         .bg(theme.page_fill(theme.surface_elevated))
-        .child(icon(
-            if collapsed {
-                "icons/chevron-right.svg"
-            } else {
-                "icons/chevron-down.svg"
-            },
+        .child(disclosure_chevron(
+            format!(
+                "review-caret-{}-{}",
+                if sticky { "sticky" } else { "row" },
+                file.path
+            ),
+            !collapsed,
             IconSize::Medium.px(&theme),
             theme.text_muted,
+            &theme,
         ))
         .child(glyph)
         .child(
@@ -481,6 +487,18 @@ impl SplitPairing {
         }
         Self { partner, secondary }
     }
+
+    /// The row that draws line `index` side by side: its own, or that of the
+    /// deletion it is paired with.
+    pub fn drawn_at(&self, index: usize) -> usize {
+        if !self.secondary.get(index).copied().unwrap_or(false) {
+            return index;
+        }
+        (0..index)
+            .rev()
+            .find(|&row| self.partner[row] == Some(index))
+            .unwrap_or(index)
+    }
 }
 
 /// One side-by-side row: the old side's line in the left half, the new
@@ -627,6 +645,8 @@ mod tests {
             pairing.secondary,
             vec![false, false, false, true, true, false, false]
         );
+        let drawn: Vec<usize> = (0..lines.len()).map(|ix| pairing.drawn_at(ix)).collect();
+        assert_eq!(drawn, [0, 1, 2, 1, 2, 5, 6]);
     }
 
     /// An uneven block leaves the extra deletions unpaired — they render on

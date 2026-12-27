@@ -766,8 +766,8 @@ fn the_new_task_work_in_menu_opens_below_its_chip(cx: &mut gpui::TestAppContext)
         "the menu hangs below its chip: popup {popup:?}, chip {chip:?}"
     );
     assert!(
-        (popup.right() - chip.right()).abs() <= px(1.),
-        "and lines up with the chip's trailing edge: popup {popup:?}, chip {chip:?}"
+        (popup.left() - chip.left()).abs() <= px(1.),
+        "and lines up with the chip's leading edge: popup {popup:?}, chip {chip:?}"
     );
 }
 
@@ -1072,6 +1072,12 @@ fn the_flyout_draws_beside_the_picker(cx: &mut gpui::TestAppContext) {
     let fixture = Fixture::new("flyout-draw");
     let alpha = fixture.worktree_dir("alpha");
     let app = test_app(cx);
+    // Where the flyout rests, not where its entrance starts.
+    cx.update(|cx| {
+        let mut theme = *crate::theme::get(cx);
+        theme.ui.motion = crate::theme::MotionPreference::Reduced;
+        cx.set_global(theme);
+    });
     let window_cx = cx.add_empty_window();
     let viewport = gpui::size(px(1200.), px(800.));
     window_cx.update(|window, cx| {

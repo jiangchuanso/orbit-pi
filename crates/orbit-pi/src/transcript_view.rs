@@ -36,8 +36,10 @@ use gpui::{
 use std::ops::Range;
 
 mod color_swatches;
+mod review_rows;
 mod shell_output;
 mod shell_purpose;
+mod tool_lists;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -47,6 +49,7 @@ use orbit_rpc::MessageUsage;
 
 use crate::motion::{Lift, LiftExt, Lifted};
 use crate::ui::button::disclosure_toggle;
+use crate::ui::style::control::ControlExt;
 use crate::ui::button::{Button, ButtonVariant};
 use crate::agent_call_display::AgentCallDisplay;
 use crate::app::OrbitApp;
@@ -54,22 +57,23 @@ use crate::context_meter::{format_tokens, hit_percent_label};
 use crate::highlight::{self, Token, TokenClass};
 use crate::message_scroller::{self, MessageScrollerState};
 use crate::motion::Hover;
-use crate::shimmer::ShimmerText;
 use crate::theme::tokens::{
     context_menu, looping, panel, picker, popover, BufferLineHeight, ButtonSize, DynamicSpacing,
     IconSize, Motion, Radius, StyledExt, TextSize, BORDER_WIDTH,
 };
+use crate::theme::Tone;
 use crate::theme::{self, Theme, ThemeMode};
-use crate::transcript::{ChatMessage, HistoryCard, Step, SummaryRow, ToolCall, ToolFacts};
+use crate::transcript::{ChatMessage, HistoryCard, ShellRow, Step, SummaryRow, ToolCall, ToolFacts};
 use crate::turn_review::{ChangedFile, TurnFiles};
-use crate::ui::button::{IconButton, IconButtonVariant};
-use crate::ui::chip::{Badge, BadgeFill, ChipButton, ChipStyle, FileChip, Pill};
+use crate::ui::button::{IconButton};
+use crate::ui::chip::{Badge, ChipButton, ChipStyle, FileChip};
 use crate::ui::glyph::{icon_tile, TileLook};
 use crate::ui::popover::{popover_list, PopoverExt};
 use crate::ui::prelude::{
     anchored_popover_at, disclosure_chevron, file_badge, file_glyph, file_icon_tile,
     icon_button_frame, nerd_font_family, picker_entry, TipExt, BUTTON_GROUP,
 };
+use crate::ui::style::control::TextTipExt;
 use crate::ui::style::surface::{inspector_inner_radius, SurfaceExt};
 use crate::ui::banner::{Banner, BannerTone};
 
@@ -86,6 +90,8 @@ fn frosted_transcript_fill(theme: Theme) -> Hsla {
     }
     match theme.floating_glass_sigma() {
         Some(_) => theme.inspector_fill(theme.surface_secondary),
+        // The Orbit pair's opaque card is the raised step, parted by its line.
+        None if theme.has_ink_states() && !theme.wallpaper.active => theme.surface_secondary,
         None => theme.overlay,
     }
 }
@@ -124,6 +130,20 @@ pub(crate) type ReviewOpener = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// from the app so an image tile can open a surface it doesn't own.
 pub(crate) type ImageOpener = Rc<dyn Fn(Arc<Image>, &mut Window, &mut App)>;
 
+/// Shows a review thread, by its id, in the Review pane.
+pub(crate) type ReviewThreadOpener = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Where each review thread of the session is, by its id. The code is left out.
+pub(crate) type ReviewPlaces = Rc<HashMap<String, crate::review_comments::Anchor>>;
+
+/// What links a sent comment and a review tool's row to their thread. Handed
+/// down from the app like [`ImageOpener`]; `None` draws them plain.
+#[derive(Clone)]
+pub(crate) struct ReviewThreadLinks {
+    pub places: ReviewPlaces,
+    pub open: ReviewThreadOpener,
+}
+
 /// Opens a delegated child's log as a tab in the right pane. Handed down from
 /// the app like [`ImageOpener`]; `None` (tests, previews) hides the button.
 pub(crate) type DockOpener = Rc<dyn Fn(crate::right_dock::SubagentTab, &mut Window, &mut App)>;
@@ -146,6 +166,10 @@ pub(crate) type QuoteOpener =
 /// (issue #199).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileAction {
+    /// A plain click: Orbit's own viewer, and never the system's app, which
+    /// would run a program the agent wrote.
+    View,
+    /// The menu's Open: the viewer for what it can show, else the system's app.
     Open,
     Reveal,
     CopyPath,
@@ -158,11 +182,24 @@ pub(crate) enum FileAction {
 /// `None` (a remote session, tests) leaves the file items out of the menu.
 pub(crate) type FileOpener = Rc<dyn Fn(String, FileAction, &mut Window, &mut App)>;
 
-/// The transcript content column's max width.
-/// Normal message content keeps this centered measure. Assistant tables
-/// break out to the transcript pane's width; their scroll viewport must not
-/// inherit this cap.
-const CONTENT_MAX_WIDTH: f32 = 960.0;
+/// The column stops giving way to the navigation rail at this width; in the
+/// range just above it the rail's resting ticks sit in the side padding.
+const RAIL_MIN_COLUMN_WIDTH: f32 = 960.0;
+
+/// The width of the conversation: messages, cards and the composer under them.
+/// It fills the panel. In a wide one it also keeps clear of the navigation rail
+/// on the left, by the same amount on the right, whether or not the rail is
+/// showing, so the column never moves when it appears.
+pub(crate) fn conversation_width(main_width: Pixels) -> Pixels {
+    let main = f32::from(main_width);
+    let rail =
+        NAVIGATION_RAIL_LEFT + NAVIGATION_RAIL_WIDTH + NAVIGATION_RAIL_CONTENT_GAP;
+    let beside_rail = (main - 2. * rail).max(RAIL_MIN_COLUMN_WIDTH);
+    px(beside_rail.min(main - 2. * CONVERSATION_PAD_X).max(0.))
+}
+
+/// The conversation's side padding in a panel too narrow for the rail.
+const CONVERSATION_PAD_X: f32 = 20.0;
 /// User-bubble max width.
 const USER_BUBBLE_MAX_WIDTH: f32 = 540.0;
 /// Message-footer action button size; the footer row, its timestamp, and
@@ -316,7 +353,7 @@ impl SectionHover {
 pub(crate) type HoveredSections = Rc<RefCell<HashMap<(usize, usize, u8), SectionHover>>>;
 /// Code blocks expanded past their collapsed preview, keyed
 /// `(message_ix, prose_namespace, block_ix)`.
-type ExpandedBlocks = Rc<RefCell<HashSet<(usize, u64, usize)>>>;
+pub(crate) type ExpandedBlocks = Rc<RefCell<HashSet<(usize, u64, usize)>>>;
 /// Persistent scroll handles for expandable "Thought" cards, keyed
 /// `(message_ix, step_ix)`. The handle lets the card read its own
 /// offset/limit so a wheel that no longer scrolls the card can be chained
@@ -333,7 +370,7 @@ pub(crate) type CollapsedThoughts = Rc<RefCell<HashMap<(usize, usize), bool>>>;
 /// and the card stops chasing the stream until they return to the bottom.
 pub(crate) type ThinkingDetached = Rc<RefCell<HashSet<(usize, usize)>>>;
 
-fn queued_row(index: usize, rows: &QueuedRows, theme: Theme) -> AnyElement {
+fn queued_row(index: usize, rows: &QueuedRows, column_width: Pixels, theme: Theme) -> AnyElement {
     let clear = rows.clear.clone();
     div()
         .id(ElementId::NamedInteger(
@@ -349,7 +386,7 @@ fn queued_row(index: usize, rows: &QueuedRows, theme: Theme) -> AnyElement {
         .child(
             div()
                 .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
+                .max_w(column_width)
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -357,8 +394,7 @@ fn queued_row(index: usize, rows: &QueuedRows, theme: Theme) -> AnyElement {
                 .child(
                     Badge::new(
                         tr!("view.queue_queued"),
-                        theme.text_secondary,
-                        BadgeFill::Solid(theme.overlay_strong),
+                        Tone::Neutral,
                     )
                     .render(&theme),
                 )
@@ -373,7 +409,7 @@ fn queued_row(index: usize, rows: &QueuedRows, theme: Theme) -> AnyElement {
                 )
                 .when(index == 0, |row| {
                     row.child(
-                        Button::new("transcript-clear-queue", ButtonVariant::Secondary)
+                        Button::new("transcript-clear-queue", ButtonVariant::Ghost)
                             .size(ButtonSize::Compact)
                             .label(tr!("view.clear_queue"))
                             .on_mouse_up(&theme, move |event, window, cx| clear(event, window, cx))
@@ -467,6 +503,7 @@ pub(crate) struct TranscriptView {
     /// Opens an attachment image in the full-window lightbox; `None` leaves
     /// the tiles non-interactive.
     pub image_opener: Option<ImageOpener>,
+    pub review_threads: Option<ReviewThreadLinks>,
     /// Opens a delegated child in the right pane; `None` hides the button.
     pub dock_opener: Option<DockOpener>,
     /// Opens the rewind picker from a user message's footer. The app always
@@ -889,7 +926,14 @@ pub(crate) struct TextSelection {
     /// Where the file items send a path; set by the app through
     /// [`crate::transcript::Transcript::set_file_opener`].
     pub(crate) files: Option<FileOpener>,
+    /// The project's files, set beside `files`. A name is only drawn as a link
+    /// when it is one of these.
+    pub(crate) project_files: Option<crate::mentions::ProjectFiles>,
 }
+
+/// Marks a text link that opens a project file rather than a web address.
+const FILE_LINK: &str = "orbit-file:";
+
 
 /// One text press remembered long enough to recognize a double- or triple-click.
 struct LastClick {
@@ -920,7 +964,15 @@ impl TextSelection {
             stream_fades: HashMap::new(),
             quote: None,
             files: None,
+            project_files: None,
         }
+    }
+
+    /// The project file `written` names, when a click on it can open it.
+    fn file_link(&self, written: &str) -> Option<String> {
+        self.files.as_ref()?;
+        let files = self.project_files.as_ref()?;
+        files.find(written).map(str::to_owned)
     }
 
     /// Start a new render frame: blocks registered by the next paint replace
@@ -1255,7 +1307,7 @@ impl TextSelection {
         if selected.contains('\n') {
             return None;
         }
-        crate::path_ref::candidate(selected)
+        crate::path_ref::candidate(selected).or_else(|| self.file_link(selected))
     }
 
     /// Message index of the block under `position` (context menu). A press in
@@ -1936,7 +1988,15 @@ fn register_text_selection(
                 if let Some(value) = url.strip_prefix("orbit-color-copy:") {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
                 } else {
-                    cx.open_url(&url);
+                    let path = match url.strip_prefix(FILE_LINK) {
+                        Some(path) => Some(path.to_owned()),
+                        None => crate::path_ref::from_link(&url),
+                    };
+                    let files = state.borrow().files.clone();
+                    match path.zip(files) {
+                        Some((path, open)) => open(path, FileAction::View, window, cx),
+                        None => cx.open_url(&url),
+                    }
                 }
             }
             window.refresh();
@@ -2140,6 +2200,7 @@ struct RowPaint {
     workspace: Option<Rc<Path>>,
     hovered_usage: Rc<Cell<Option<usize>>>,
     image_opener: Option<ImageOpener>,
+    review_threads: Option<ReviewThreadLinks>,
     dock_opener: Option<DockOpener>,
     /// The rewind action, present only on user rows.
     rewind: Option<RewindOpener>,
@@ -2213,6 +2274,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
     let summary_usage = view.summary_usage.clone();
     let review_changes = view.review_changes.clone();
     let image_opener = view.image_opener.clone();
+    let review_threads = view.review_threads.clone();
     let dock_opener = view.dock_opener.clone();
     let rewind = view.rewind.clone();
     let regenerate = view.regenerate.clone();
@@ -2240,18 +2302,16 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
     let show_rail = user_turns.len() >= 2
         && view.main_width >= px(NAVIGATION_RAIL_MIN_MAIN_WIDTH)
         && scroller.is_scrollable();
-    // Reserve the rail's gutter only from spare space outside the normal
-    // text strip, so expanding a table never makes it narrower than prose.
+    // A table may use the padding beside the column, but not the rail's gutter,
+    // and never less than the column itself.
     let table_inset = if show_rail {
-        ((view.main_width - px(40. + CONTENT_MAX_WIDTH)) / 2.).clamp(
-            px(0.),
-            px(NAVIGATION_RAIL_LEFT + NAVIGATION_RAIL_WIDTH + NAVIGATION_RAIL_CONTENT_GAP - 20.),
-        )
+        px(NAVIGATION_RAIL_LEFT + NAVIGATION_RAIL_WIDTH + NAVIGATION_RAIL_CONTENT_GAP
+            - CONVERSATION_PAD_X)
     } else {
         px(0.)
     };
-    let available_width = (view.main_width - px(40.)).max(px(0.));
-    let column_width = available_width.min(px(CONTENT_MAX_WIDTH));
+    let available_width = (view.main_width - px(2. * CONVERSATION_PAD_X)).max(px(0.));
+    let column_width = conversation_width(view.main_width);
     let table_breakout = TableBreakout {
         max_width: (available_width - table_inset * 2.).max(column_width),
         column_width,
@@ -2273,7 +2333,8 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
             let messages = messages.borrow();
             // The hovered index is persistent panel state and can outlive a
             // transcript swap (session switch), so never index unguarded.
-            let prompt = snippet(&messages.get(ix)?.text(), 100);
+            let prompt = messages.get(ix)?.text();
+            let prompt = snippet(&crate::review_comments::format::preview(&prompt), 100);
             let response = messages
                 .get(ix + 1..)
                 .unwrap_or(&[])
@@ -2341,7 +2402,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     row_count + usize::from(awaiting_reply.get() || summary_files.is_some());
                 if let (Some(rows), Some(index)) = (&queued, ix.checked_sub(start)) {
                     if index < rows.previews.len() {
-                        return queued_row(index, rows, theme);
+                        return queued_row(index, rows, column_width, theme);
                     }
                 }
                 // The prompt is out; the answer has not started. Show the same live
@@ -2362,7 +2423,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(CONTENT_MAX_WIDTH))
+                                .max_w(column_width)
                                 .min_w_0()
                                 .child(render_working_indicator(elapsed, None, None, theme)),
                         )
@@ -2381,6 +2442,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     expanded_files.clone(),
                     scroller.clone(),
                     summary_turn.and_then(|turn| review_changes.clone().map(|open| (turn, open))),
+                    &text_selection,
                 );
                 // One run footer, after the changed-files card (turn order:
                 // answer → files card → Copy): the copy affordance copies the
@@ -2441,7 +2503,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(CONTENT_MAX_WIDTH))
+                            .max_w(column_width)
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -2481,6 +2543,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     workspace: workspace_rc.clone(),
                     hovered_usage: hovered_usage.clone(),
                     image_opener: image_opener.clone(),
+                    review_threads: review_threads.clone(),
                     dock_opener: dock_opener.clone(),
                     rewind: rewind.clone(),
                     regenerate: regenerate.clone(),
@@ -2507,6 +2570,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     expanded_files.clone(),
                     scroller.clone(),
                     review_changes.clone().map(|open| (*turn, open)),
+                    &text_selection,
                 );
                 div()
                     .w_full()
@@ -2523,7 +2587,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(CONTENT_MAX_WIDTH))
+                                    .max_w(column_width)
                                     .min_w_0()
                                     .child(card),
                             ),
@@ -2888,9 +2952,22 @@ fn render_rail_hint(
                 .text_size(TextSize::Small.px(&theme))
                 .line_height(theme.ui_px(16.))
                 .text_color(theme.text_muted)
-                .child(tr!(
-                    "transcript_view.click_a_line_or_press_to_revisit_any_prompt"
-                )),
+                .child(
+                    match (
+                        crate::commands::primary_chord(crate::commands::CommandId::PrevTurn),
+                        crate::commands::primary_chord(crate::commands::CommandId::NextTurn),
+                    ) {
+                        (Some(prev), Some(next)) => tr!(
+                            "transcript_view.click_a_line_or_press_to_revisit_any_prompt",
+                            keys = format!(
+                                "{} {}",
+                                crate::platform::shortcuts::label(&prev),
+                                crate::platform::shortcuts::label(&next)
+                            )
+                        ),
+                        _ => tr!("transcript_view.click_a_line"),
+                    },
+                ),
         )
         .on_click(move |_, _, cx| {
             crate::transcript::dismiss_rail_hint_state(&rail_hint_dismissed, &rail_hint_shown_at);
@@ -2922,7 +2999,7 @@ fn render_row(paint: RowPaint, cx: &gpui::App) -> AnyElement {
     let _scope = TextScopeGuard::enter(TextScope {
         state: paint.text_selection.clone(),
         message_ix: paint.ix,
-        color_swatches: !message.user && message.summary.is_none(),
+        color_swatches: message.is_assistant(),
     });
     let followup = starts_followup_turn(&messages, paint.ix);
     let first = paint.ix == 0;
@@ -2930,6 +3007,8 @@ fn render_row(paint: RowPaint, cx: &gpui::App) -> AnyElement {
 
     let inner = if let Some(summary) = message.summary.as_ref() {
         render_summary_card(summary, &paint)
+    } else if let Some(shell) = message.shell.as_ref() {
+        render_shell_row(shell, &paint)
     } else if message.user {
         render_user_bubble(message, &paint, cx).into_any_element()
     } else {
@@ -2941,6 +3020,16 @@ fn render_row(paint: RowPaint, cx: &gpui::App) -> AnyElement {
             "transcript-row".into(),
             paint.ix as u64,
         ))
+        .role(gpui::Role::Article)
+        .aria_label(if message.user {
+            tr!("transcript.from_you")
+        } else if message.is_assistant() {
+            "pi".to_string()
+        } else {
+            tr!("transcript.from_session")
+        })
+        .aria_position_in_set(paint.ix + 1)
+        .aria_size_of_set(paint.row_count)
         .group(TURN_GROUP)
         .w_full()
         .flex()
@@ -3007,6 +3096,7 @@ fn render_summary_card(row: &SummaryRow, paint: &RowPaint) -> AnyElement {
 
     let header = div()
         .id(ElementId::NamedInteger("summary-head".into(), ix as u64))
+        .aria_expanded(expanded)
         .h(DynamicSpacing::Base32.px(&theme))
         .px(DynamicSpacing::Base08.px(&theme))
         .flex()
@@ -3101,6 +3191,70 @@ fn render_summary_card(row: &SummaryRow, paint: &RowPaint) -> AnyElement {
     card.into_any_element()
 }
 
+/// A command the user ran from the composer: the agent's own shell card, with
+/// a line under it saying whose command it was and who can see the result.
+/// Open until closed, because its output is what the user asked for.
+fn render_shell_row(row: &ShellRow, paint: &RowPaint) -> AnyElement {
+    let theme = paint.theme;
+    let key = (paint.ix, 0);
+    let closed = paint
+        .expanded_sections
+        .borrow()
+        .contains(&(key.0, key.1, shell_output::CLOSED));
+    let card = render_activity_card(
+        &row.call,
+        false,
+        theme,
+        paint.nerd.as_ref(),
+        key,
+        !closed,
+        paint.expanded_tools.clone(),
+        paint.open_child_logs.clone(),
+        paint.copied_sections.clone(),
+        paint.hovered_sections.clone(),
+        paint.expanded_sections.clone(),
+        paint.scroller.clone(),
+        None,
+        None,
+        None,
+        paint.workspace.as_deref(),
+    );
+    let mut note = vec![if row.excluded {
+        tr!("transcript.shell_by_you_private")
+    } else {
+        tr!("transcript.shell_by_you")
+    }];
+    if row.cancelled {
+        note.push(tr!("transcript.shell_stopped"));
+    }
+    if let Some(path) = &row.full_output_path {
+        note.push(tr!("transcript.shell_full_output", path = path));
+    }
+    let ix = paint.ix;
+    div()
+        .debug_selector(move || format!("shell-row-{ix}"))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(DynamicSpacing::Base04.px(&theme))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .inspector_card(&theme, frosted_transcript_fill(theme))
+                .child(card),
+        )
+        .child(
+            div()
+                .px(DynamicSpacing::Base12.px(&theme))
+                .text_size(TextSize::Small.px(&theme))
+                .text_color(theme.text_muted)
+                .child(note.join(" · ")),
+        )
+        .into_any_element()
+}
+
 /// End-aligned user row: neutral raised bubble, persistent quiet
 /// footer below. Attached images render as a tile grid above the text
 /// bubble.
@@ -3113,9 +3267,10 @@ fn render_user_bubble(message: &ChatMessage, paint: &RowPaint, cx: &gpui::App) -
     // tray uses — while the typed prose stays prose. The split is read back
     // from the text itself, so a session reloaded from pi shows exactly what
     // the live send showed.
-    // Quotes lead the prompt (issue #187); read them off first, so the file
-    // block is still the tail of what remains.
-    let (quotes, after_quotes) = crate::annotation::split(&text);
+    // Review comments lead the prompt, then quotes (issue #187); read them off
+    // first, so the file block is still the tail of what remains.
+    let (reviews, after_reviews) = crate::review_comments::format::split(&text);
+    let (quotes, after_quotes) = crate::annotation::split(after_reviews);
     let (body, attached) = match OrbitApp::split_attached_files(after_quotes) {
         Some((body, paths)) => (body, paths),
         None => (after_quotes, Vec::new()),
@@ -3127,6 +3282,14 @@ fn render_user_bubble(message: &ChatMessage, paint: &RowPaint, cx: &gpui::App) -
         .flex_col()
         .items_end()
         .gap(DynamicSpacing::Base04.px(&theme))
+        .children(
+            reviews
+                .iter()
+                .enumerate()
+                .map(|(block_ix, block)| {
+                    user_review_card(block, ix, block_ix, theme, paint.review_threads.as_ref())
+                }),
+        )
         // The passages this message quoted, oldest first, above what was typed.
         .children(
             quotes
@@ -3152,6 +3315,7 @@ fn render_user_bubble(message: &ChatMessage, paint: &RowPaint, cx: &gpui::App) -
                                 "user-image".into(),
                                 (ix as u64) << 20 | image_ix as u64,
                             ))
+                            .aria_label(tr!("wallpaper.image"))
                             .size(px(112.))
                             .rounded(panel::RADIUS.px(&theme))
                             .border_1()
@@ -3175,8 +3339,9 @@ fn render_user_bubble(message: &ChatMessage, paint: &RowPaint, cx: &gpui::App) -
         })
         .when(!body.trim().is_empty(), |column| {
             column.child(
-                user_message_bubble(body, theme, Some(paint.table_breakout.column_width)).child(
-                    render_prose(
+                user_message_bubble(body, theme, Some(paint.table_breakout.column_width))
+                    .debug_selector(move || format!("user-bubble-{ix}"))
+                    .child(render_prose(
                         body,
                         LineBreaks::Typed,
                         ix,
@@ -3188,8 +3353,7 @@ fn render_user_bubble(message: &ChatMessage, paint: &RowPaint, cx: &gpui::App) -
                         true,
                         paint.scroller.clone(),
                         None,
-                    ),
-                ),
+                    )),
             )
         })
         // The files the prompt referenced, in the order they were folded.
@@ -3228,6 +3392,121 @@ fn render_user_bubble(message: &ChatMessage, paint: &RowPaint, cx: &gpui::App) -
             None,
             None,
         ))
+}
+
+/// One review comment or reply a sent message carried: where it is, the code it
+/// is about (clamped), and what the person wrote. A filled card without a blur
+/// of its own: one message can carry twenty.
+fn user_review_card(
+    block: &crate::review_comments::Block,
+    ix: usize,
+    block_ix: usize,
+    theme: Theme,
+    links: Option<&ReviewThreadLinks>,
+) -> AnyElement {
+    use crate::app::review_comments_ui::lines_suffix;
+    use crate::review_comments::Block;
+
+    /// Lines of code on show.
+    const CODE_LINES: usize = 4;
+
+    let (thread, anchor, body) = match block {
+        Block::Comment {
+            thread,
+            anchor,
+            body,
+        } => (thread, Some(anchor), body),
+        Block::Reply { thread, body } => (thread, None, body),
+    };
+    // The lines stay in view however long the path is.
+    let (place, lines) = match anchor {
+        Some(anchor) => (anchor.path.clone(), lines_suffix(anchor)),
+        None => (tr!("transcript.review_reply"), String::new()),
+    };
+    let name = format!("{place}{lines} {body}");
+    let card = div()
+        .id(ElementId::NamedInteger(
+            "user-review".into(),
+            (ix as u64) << 20 | block_ix as u64,
+        ))
+        .debug_selector(move || format!("user-review-{ix}-{block_ix}"))
+        .max_w(px(USER_BUBBLE_MAX_WIDTH))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(DynamicSpacing::Base06.px(&theme))
+        .px(DynamicSpacing::Base12.px(&theme))
+        .py(DynamicSpacing::Base08.px(&theme))
+        .rounded(panel::RADIUS.px(&theme))
+        .border_1()
+        .border_color(theme.hairline())
+        .bg(theme.card_fill(theme.surface_elevated))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base04.px(&theme))
+                .text_size(TextSize::Small.px(&theme))
+                .text_color(theme.text_muted)
+                .child(crate::ui::prelude::icon(
+                    "icons/chat.svg",
+                    IconSize::XSmall.px(&theme),
+                    theme.text_muted,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .text_tip(format!("{place}{lines}"))
+                        .child(div().min_w_0().truncate().child(place))
+                        .child(div().flex_none().child(lines)),
+                ),
+        )
+        .children(anchor.map(|anchor| {
+            code_excerpt(&anchor.quote, CODE_LINES, theme)
+                .debug_selector(move || format!("user-review-code-{ix}-{block_ix}"))
+        }))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(TextSize::Reading.px(&theme))
+                .text_color(theme.text_primary)
+                .whitespace_normal()
+                .child(body.clone()),
+        );
+    // Without its thread, as after a rewind, there is nothing to open.
+    match links.filter(|links| links.places.contains_key(thread)) {
+        Some(links) => review_rows::opens(card, name, thread.clone(), links, &theme)
+            // The ring's room took the edge's color.
+            .border_color(theme.hairline())
+            .lift(&theme, Lift::edge(&theme))
+            .into_any_element(),
+        None => card.into_any_element(),
+    }
+}
+
+/// The first lines of a comment's code, none of them wrapped, and a mark where
+/// more follow. `line_clamp` counts wrapped rows only, each line on its own, so
+/// the lines are cut here.
+pub(crate) fn code_excerpt(quote: &[String], limit: usize, theme: Theme) -> gpui::Div {
+    let more = quote.len() > limit;
+    div()
+        .min_w_0()
+        .border_l_2()
+        .border_color(theme.text_muted)
+        .pl(DynamicSpacing::Base12.px(&theme))
+        .font_family(theme::code_font_family())
+        .text_size(TextSize::Small.px(&theme))
+        .text_color(theme.text_secondary)
+        .children(quote.iter().take(limit).enumerate().map(|(at, line)| {
+            // An empty line keeps its height.
+            let line = if line.is_empty() { " " } else { line };
+            let cut = more && at + 1 == limit;
+            div()
+                .truncate()
+                .child(format!("{line}{}", if cut { "…" } else { "" }))
+        }))
 }
 
 /// One quote a sent message carried: a small "Quoted" label, the passage in
@@ -3317,7 +3596,7 @@ pub(crate) fn user_message_bubble(
         .text_color(theme.text_primary)
         .px(DynamicSpacing::Base12.px(&theme))
         .py(DynamicSpacing::Base08.px(&theme))
-        .text_size(TextSize::Default.px(&theme))
+        .text_size(TextSize::Reading.px(&theme))
         .whitespace_normal()
 }
 
@@ -3508,6 +3787,7 @@ fn render_assistant(message: &ChatMessage, paint: &RowPaint) -> impl IntoElement
                         paint.collapsed_thoughts.clone(),
                         paint.thinking_detached.clone(),
                         paint.image_opener.clone(),
+                        paint.review_threads.as_ref(),
                         paint.dock_opener.clone(),
                         paint.workspace.as_deref(),
                     )
@@ -3598,6 +3878,7 @@ fn render_assistant(message: &ChatMessage, paint: &RowPaint) -> impl IntoElement
                 paint.collapsed_thoughts.clone(),
                 paint.thinking_detached.clone(),
                 paint.image_opener.clone(),
+                paint.review_threads.as_ref(),
                 paint.dock_opener.clone(),
                 paint.workspace.as_deref(),
             ));
@@ -3859,6 +4140,7 @@ fn render_activity_group(
     collapsed_thoughts: CollapsedThoughts,
     thinking_detached: ThinkingDetached,
     image_opener: Option<ImageOpener>,
+    review_threads: Option<&ReviewThreadLinks>,
     dock_opener: Option<DockOpener>,
     workspace: Option<&Path>,
 ) -> gpui::Div {
@@ -3918,7 +4200,7 @@ fn render_activity_group(
             // already say it is open.
             let chip = ChipButton::new(
                 format!("activity-toggle-{}-{}", ix, key.1),
-                ChipStyle::Quiet,
+                ChipStyle::Picker,
             )
             .shrink()
             .caret(false)
@@ -4046,6 +4328,7 @@ fn render_activity_group(
                     expanded_sections.clone(),
                     scroller.clone(),
                     image_opener.clone(),
+                    review_threads,
                     dock_opener.clone(),
                     workspace,
                 );
@@ -4841,7 +5124,7 @@ fn activity_keys(
 /// The collapsed header's middle slot for one child: what it is doing now, or
 /// the terminal state. Data (a tool preview) passes through untranslated; the
 /// status words are keys.
-/// A child's state as one leading mark, in the parent's own activity
+/// A child's state as one mark, in the parent's own activity
 /// language: a working child turns the shared spinner (static under Reduce
 /// Motion), a queued one waits in muted ink, and a settled one shows its
 /// outcome. Shape differs per state, so tone is never the only signal. The
@@ -5040,14 +5323,20 @@ fn render_subagent_card(
             child,
             pulse,
             ElementId::NamedInteger("subagent-spin".into(), id << 8 | ix as u64),
-            IconSize::Medium.px(&theme),
+            IconSize::XSmall.px(&theme),
             theme,
         );
+        // The kind leads and the state ends the row, as on every tool call.
+        let tone = match child.status {
+            Status::Failed => theme.error,
+            Status::Running if pulse => theme.accent_text,
+            _ => theme.text_muted,
+        };
         // A chain runs in order, so its rows carry their step number: the
         // footer's `step 2 of 3` then points at a row the eye can find.
         let chain = matches!(run.mode, crate::subagent::Mode::Chain) && children_len > 1;
         row = row
-            .child(status_mark)
+            .child(activity_glyph(activity_icon("subagent"), tone, &theme))
             .when(chain, |row| {
                 row.child(
                     div()
@@ -5173,13 +5462,22 @@ fn render_subagent_card(
                     .debug_selector(move || format!("subagent-open-in-pane-{ix}")),
                 )
             })
+            .child(activity_end_mark(
+                move || format!("subagent-state-{}-{}-{ix}", key.0, key.1),
+                status_mark,
+                &theme,
+            ))
             // The row opens a log, so it says so the way every other
             // expandable activity row does.
-            .child(disclosure_chevron(
-                format!("subagent-row-caret-{}-{}-{ix}", key.0, key.1),
-                open && open_child == Some(ix),
-                IconSize::XSmall.px(&theme),
-                theme.text_muted,
+            .child(activity_end_mark(
+                move || format!("subagent-caret-{}-{}-{ix}", key.0, key.1),
+                disclosure_chevron(
+                    format!("subagent-row-caret-{}-{}-{ix}", key.0, key.1),
+                    open && open_child == Some(ix),
+                    IconSize::XSmall.px(&theme),
+                    theme.text_muted,
+                    &theme,
+                ),
                 &theme,
             ));
         card = card.child(SubagentRowKeys {
@@ -5577,14 +5875,7 @@ pub(crate) fn render_subagent_panel(
             .child(content)
     };
     let tag = |label: String| {
-        Badge::new(
-            label,
-            theme.text_secondary,
-            BadgeFill::Framed {
-                face: theme.page_fill(theme.surface_secondary),
-                edge: theme.hairline(),
-            },
-        )
+        Badge::new(label, Tone::Neutral)
         .render(&theme)
     };
 
@@ -5676,11 +5967,7 @@ pub(crate) fn render_subagent_panel(
                 )
                 .child(
                     div().flex_none().child(
-                        Badge::new(
-                            subagent_status_label(child),
-                            tone,
-                            BadgeFill::Outline(tone),
-                        )
+                        Badge::tinted(subagent_status_label(child), tone)
                         .render(&theme),
                     ),
                 ),
@@ -5873,8 +6160,7 @@ pub(crate) fn render_subagent_panel(
                 label.child(
                     Badge::new(
                         tr!("right_dock.live"),
-                        theme.accent_text,
-                        BadgeFill::Outline(theme.accent_text),
+                        Tone::Accent,
                     )
                     .render(&theme),
                 )
@@ -6254,18 +6540,11 @@ fn subagent_report_section(
         })
         .cursor_pointer()
         .when(copied, |button| button.bg(theme.success.opacity(0.10)))
-        .child(glyph(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
+        .child(copy_confirm_icon(
+            format!("subagent-copy-confirm-{}-{}-{section}", key.0, key.1),
+            copied,
             ButtonSize::Compact.icon_size().px(&theme),
-            if copied {
-                theme.success
-            } else {
-                theme.text_muted
-            },
+            theme,
         ))
         .on_click(move |_, _, cx| {
             // The whole report the card holds, not the display-capped copy.
@@ -6401,9 +6680,18 @@ fn render_activity_card(
     expanded_sections: ExpandedSections,
     scroller: MessageScrollerState,
     image_opener: Option<ImageOpener>,
+    review_threads: Option<&ReviewThreadLinks>,
     dock_opener: Option<DockOpener>,
     workspace: Option<&Path>,
 ) -> AnyElement {
+    // What the agent did in a review thread is said on one line, which leads to
+    // the thread. A failed call is a card like any other, with its error.
+    let review_failure = review_rows::failure(tool, review_threads);
+    if review_failure.is_none() {
+        if let Some(row) = review_rows::render(tool, pulse, theme, key, review_threads) {
+            return row;
+        }
+    }
     // A structured questionnaire gets its own card — the raw arguments JSON
     // and the generic "Command/Arguments" detail would bury the question.
     if crate::ask::is_ask_tool(&tool.name)
@@ -6427,6 +6715,8 @@ fn render_activity_card(
             dock_opener,
         );
     }
+    let list = tool_lists::parse(tool);
+    let list_headline = list.as_ref().and_then(tool_lists::ToolList::headline);
     let mcp = mcp_tool_parts(&tool.name);
     let action = match mcp {
         Some((server, _)) => tr!("mcp.card_action", server = server),
@@ -6443,11 +6733,13 @@ fn render_activity_card(
         None if tool_command(tool).is_some() => {
             command_preview(&activity_preview(tool), workspace)
         }
+        None if list_headline.is_some() => list_headline.unwrap_or_default(),
         // A path inside the workspace reads from its root, as a command's
         // `cd <workspace>` prelude is dropped: the home prefix is the same on
         // every row and pushed the file name into the ellipsis.
         None => workspace_relative_path(&activity_preview(tool), workspace),
     };
+    let (action, detail) = review_failure.unwrap_or((action, detail));
     let icon = activity_icon(&tool.name);
     // The glyph tone: state color while the call runs or once it failed;
     // settled work is monochrome ink. The glyph shape names the kind, so a
@@ -6470,7 +6762,23 @@ fn render_activity_card(
         tool.args.as_ref().is_some_and(|args| !args.is_null()) || tool.output.is_some();
     // An edit/write tool carries its own change; the header copy button and
     // the expanded body both read from it.
-    let diff = edit_diff(tool);
+    let header_copy = edit_diff(tool)
+        .map(|rows| {
+            (
+                EDIT_DIFF_COPY_SECTION,
+                edit_patch_text(&rows),
+                tr!("transcript.copy_diff"),
+            )
+        })
+        .or_else(|| {
+            list.as_ref().map(|list| {
+                (
+                    tool_lists::SECTION,
+                    list.copy_text(),
+                    tr!("transcript.copy_section"),
+                )
+            })
+        });
     // File-content tools get their file's devicon in the header; the
     // devicons palette follows the theme.
     let file_path = file_preview_path(tool);
@@ -6480,7 +6788,8 @@ fn render_activity_card(
     // the code alone.
     let read_range = read_listing(tool)
         .filter(|listing| listing.is_partial())
-        .map(|listing| read_range_label(&listing));
+        .map(|listing| read_range_label(&listing))
+        .or_else(|| list.as_ref().map(tool_lists::ToolList::summary));
 
     // gpui 0.2.2's `overflow_hidden` clips a rectangle, not the border radius
     // (`Style::overflow_mask` builds the `ContentMask` from `bounds` alone), so
@@ -6562,10 +6871,11 @@ fn render_activity_card(
                 .when(is_command, |row| {
                     let mut row = row
                         .h(DynamicSpacing::Base40.px(&theme))
-                        .px(DynamicSpacing::Base12.px(&theme))
-                        .gap(DynamicSpacing::Base04.px(&theme))
+                        // Only the text is inset further; the end marks keep
+                        // the column of the rows around the card.
+                        .pl(DynamicSpacing::Base12.px(&theme))
                         .text_color(theme.text_secondary);
-                    let title = div().min_w_0().truncate();
+                    let title = div().flex_1().min_w_0().truncate();
                     if let Some(caption) = purpose {
                         let hint = if completed {
                             format!("{} · {caption}", tr!("transcript.shell_completed"))
@@ -6608,6 +6918,10 @@ fn render_activity_card(
                             .child(action),
                     )
                 })
+                // Whatever fills the row, its end marks sit at the end.
+                .when(detail.is_empty() && !is_command, |row| {
+                    row.child(div().flex_1())
+                })
                 .when(!detail.is_empty() && !is_command, |row| {
                     if let Some(url) = tool_url(tool) {
                         // A fetch tool's preview is the URL itself: a link
@@ -6645,15 +6959,38 @@ fn render_activity_card(
                                 file_badge(path, theme),
                             ));
                         }
+                        let label = div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text_secondary)
+                            .child(detail);
+                        let link = file_path.zip(text_scope()).and_then(|(path, scope)| {
+                            let state = scope.state.borrow();
+                            state.file_link(path).zip(state.files.clone())
+                        });
+                        let label = match link {
+                            Some((path, open)) => file_link(
+                                label
+                                    // The wash reaches past the name, which
+                                    // stays where an unlinked one sits.
+                                    .px(DynamicSpacing::Base04.px(&theme))
+                                    .mx(-DynamicSpacing::Base04.px(&theme))
+                                    .debug_selector(move || {
+                                        format!("tool-file-{}-{}", key.0, key.1)
+                                    }),
+                                ElementId::NamedInteger(
+                                    "tool-file".into(),
+                                    (key.0 as u64) << 16 | key.1 as u64,
+                                ),
+                                path,
+                                open,
+                                theme,
+                            ),
+                            None => label.into_any_element(),
+                        };
                         row.child(
                             preview
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(theme.text_secondary)
-                                        .child(detail),
-                                )
+                                .child(label)
                                 .when_some(read_range.clone(), |preview, range| {
                                     // The path truncates first; the range is
                                     // short and always whole.
@@ -6680,12 +7017,11 @@ fn render_activity_card(
                 })
                 // Optional controls sit left of the status mark and the
                 // caret, so ✓ and › hold one column down the whole turn.
-                .when_some(diff.clone(), |row, rows| {
+                .when_some(header_copy, |row, (section, text, tip)| {
                     let copied = copied_sections
                         .borrow()
-                        .get(&(key.0, key.1, EDIT_DIFF_COPY_SECTION))
+                        .get(&(key.0, key.1, section))
                         .is_some_and(|at| at.elapsed() < COPY_FEEDBACK);
-                    let patch = edit_patch_text(&rows);
                     let copied_sections = copied_sections.clone();
                     row.child(
                         IconButton::glyph(
@@ -6693,35 +7029,27 @@ fn render_activity_card(
                                 "copy-edit-diff".into(),
                                 (key.0 as u64) << 16 | key.1 as u64,
                             ),
-                            glyph(
-                                if copied {
-                                    "icons/check.svg"
-                                } else {
-                                    "icons/copy.svg"
-                                },
+                            copy_confirm_icon(
+                                format!("header-copy-confirm-{}-{}-{section}", key.0, key.1),
+                                copied,
                                 ButtonSize::Compact.icon_size().px(&theme),
-                                if copied {
-                                    theme.success
-                                } else {
-                                    theme.text_muted
-                                },
+                                theme,
                             ),
                         )
                         .size(ButtonSize::Compact)
-                        .variant(IconButtonVariant::Glass)
-                        .tip(tr!("transcript.copy_diff"))
+                        .tip(tip)
                         .on_click(&theme, move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(patch.clone()));
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             copied_sections
                                 .borrow_mut()
-                                .insert((key.0, key.1, EDIT_DIFF_COPY_SECTION), Instant::now());
+                                .insert((key.0, key.1, section), Instant::now());
                             cx.stop_propagation();
                             cx.refresh_windows();
                         }),
                     )
                 })
                 .when(pulse, |row| {
-                    row.child(crate::ui::prelude::spinner(
+                    let spinner = crate::ui::prelude::spinner(
                         ElementId::NamedInteger(
                             "activity-spin".into(),
                             (key.0 as u64) << 16 | key.1 as u64,
@@ -6729,6 +7057,11 @@ fn render_activity_card(
                         IconSize::XSmall.px(&theme),
                         theme.accent_text,
                         theme,
+                    );
+                    row.child(activity_end_mark(
+                        move || format!("tool-state-{}-{}", key.0, key.1),
+                        spinner,
+                        &theme,
                     ))
                 })
                 .when(is_command && tool.failed, |row| {
@@ -6751,7 +7084,7 @@ fn render_activity_card(
                     } else {
                         theme.text_muted.opacity(0.)
                     };
-                    if is_command {
+                    let caret = if is_command {
                         CommandChevron {
                             id: id.into(),
                             open: detail_shown,
@@ -6762,7 +7095,12 @@ fn render_activity_card(
                         .into_any_element()
                     } else {
                         disclosure_chevron(id, detail_shown, size, color, &theme)
-                    }
+                    };
+                    activity_end_mark(
+                        move || format!("tool-caret-{}-{}", key.0, key.1),
+                        caret,
+                        &theme,
+                    )
                 }),
             has_detail.then(|| {
                 (
@@ -6823,15 +7161,14 @@ fn truncation_label(facts: &ToolFacts) -> Option<String> {
 fn truncation_chip(facts: &ToolFacts, theme: Theme) -> Option<AnyElement> {
     let label = truncation_label(facts)?;
     Some(
-        Pill::new(label, theme.warning)
+        Badge::new(label, Tone::Warning)
+            .bare()
             .leading(glyph(
                 "icons/tools/truncated.svg",
                 IconSize::XSmall.px(&theme),
                 theme.warning,
             ))
-            .render(&theme)
-            .flex_none()
-            .into_any_element(),
+            .render(&theme),
     )
 }
 
@@ -6911,6 +7248,8 @@ fn render_tool_detail(
     // A text read is its file's lines: the path and range already sit in the
     // header, so the arguments JSON would only repeat them.
     let listing = read_listing(tool);
+    // A todo, plan or search is a list: it says all its JSON and text would.
+    let list = tool_lists::parse(tool);
     // A shell command's output is terminal text: one row per line, scrolled
     // sideways rather than wrapped, with grep-style locations dimmed.
     let command = tool_command(tool);
@@ -6921,7 +7260,7 @@ fn render_tool_detail(
             Some(highlight::Lang::Shell),
             true,
         )),
-        None if diff.is_some() || listing.is_some() => None,
+        None if diff.is_some() || listing.is_some() || list.is_some() => None,
         None => tool.args.as_ref().map(|args| {
             (
                 tr!("transcript.arguments"),
@@ -6950,6 +7289,7 @@ fn render_tool_detail(
             tool.path.as_deref().and_then(path_lang),
             false,
         )),
+        None if list.is_some() => None,
         None => output.as_ref().map(|output| {
             (
                 tr!("transcript.output"),
@@ -6987,6 +7327,24 @@ fn render_tool_detail(
                 })
                 .child(render_edit_diff(
                     rows,
+                    key,
+                    expanded_sections.clone(),
+                    scroller.clone(),
+                    theme,
+                )),
+        );
+    }
+    if let Some(list) = list.as_ref() {
+        container = container.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .border_t_1()
+                .border_color(theme.hairline())
+                .when(images.is_empty(), |d| {
+                    d.rounded_b(inspector_inner_radius(&theme))
+                })
+                .child(list.render(
                     key,
                     expanded_sections.clone(),
                     scroller.clone(),
@@ -7059,6 +7417,7 @@ fn render_tool_detail(
                             "tool-image".into(),
                             (key.0 as u64) << 32 | (key.1 as u64) << 16 | image_ix as u64,
                         ))
+                        .aria_label(tr!("wallpaper.image"))
                         .debug_selector(move || {
                             format!("tool-image-{}-{}-{image_ix}", key.0, key.1)
                         })
@@ -7954,12 +8313,47 @@ fn render_edit_diff(
     scroller: MessageScrollerState,
     theme: Theme,
 ) -> AnyElement {
-    let total = rows.len();
+    render_folding_rows(
+        rows.len(),
+        FoldingRows {
+            name: "edit-diff",
+            section: EDIT_DIFF_COPY_SECTION,
+            show_all: "transcript.show_all_lines",
+            clipped: "transcript.showing_first_diff",
+        },
+        key,
+        expanded_sections,
+        scroller,
+        theme,
+        |ix| render_edit_diff_row(&rows[ix], ix, key, theme),
+    )
+}
+
+/// What one kind of folding body calls itself: its element ids, its fold slot
+/// and the locale keys of its toggle.
+struct FoldingRows {
+    name: &'static str,
+    section: u8,
+    show_all: &'static str,
+    clipped: &'static str,
+}
+
+/// Rows that fold to a preview when there are many, so one virtualized
+/// transcript row stays bounded however long the tool's result is.
+fn render_folding_rows(
+    total: usize,
+    fold: FoldingRows,
+    key: (usize, usize),
+    expanded_sections: ExpandedSections,
+    scroller: MessageScrollerState,
+    theme: Theme,
+    row: impl Fn(usize) -> AnyElement,
+) -> AnyElement {
     let foldable = total > EDIT_DIFF_COLLAPSE_LINES;
     let expanded = foldable
         && expanded_sections
             .borrow()
-            .contains(&(key.0, key.1, EDIT_DIFF_COPY_SECTION));
+            .contains(&(key.0, key.1, fold.section));
     let visible = if foldable && !expanded {
         EDIT_DIFF_PREVIEW_LINES.min(total)
     } else {
@@ -7967,17 +8361,13 @@ fn render_edit_diff(
     };
     let clipped = expanded && total > EDIT_DIFF_PAINT_LINES;
     let arrival = fold_arrival(
-        format!("edit-diff-caret-{}-{}", key.0, key.1),
+        format!("{}-caret-{}-{}", fold.name, key.0, key.1),
         expanded,
         key.0,
         &scroller,
         &theme,
     );
-    let mut painted = rows
-        .iter()
-        .take(visible)
-        .enumerate()
-        .map(|(line_ix, row)| render_edit_diff_row(row, line_ix, key, theme));
+    let mut painted = (0..visible).map(row);
     let mut body = div()
         .w_full()
         .min_w_0()
@@ -8001,19 +8391,19 @@ fn render_edit_diff(
         let label = if expanded {
             tr!("transcript.show_less")
         } else {
-            tr!("transcript.show_all_lines", count = total)
+            tr!(fold.show_all, count = total)
         };
         body = body.child(
             disclosure_toggle(ElementId::NamedInteger(
-                    "edit-diff-fold".into(),
-                    ((key.0 as u64) << 16 | key.1 as u64) << 8 | EDIT_DIFF_COPY_SECTION as u64,
+                    format!("{}-fold", fold.name).into(),
+                    ((key.0 as u64) << 16 | key.1 as u64) << 8 | fold.section as u64,
                 ), &theme, ButtonSize::Default)
             // Full width with its label at the start, so the paint-cap note
             // can fill the rest of the row.
             .w_full()
             .justify_start()
             .child(disclosure_chevron(
-                format!("edit-diff-caret-{}-{}", key.0, key.1),
+                format!("{}-caret-{}-{}", fold.name, key.0, key.1),
                 expanded,
                 IconSize::XSmall.px(&theme),
                 theme.text_muted,
@@ -8029,13 +8419,13 @@ fn render_edit_diff(
                         .font_weight(FontWeight::NORMAL)
                         .text_color(theme.text_muted)
                         .child(tr!(
-                            "transcript.showing_first_diff",
+                            fold.clipped,
                             count = EDIT_DIFF_PAINT_LINES
                         )),
                 )
             })
             .on_click(move |_, _, cx| {
-                let fold_key = (key.0, key.1, EDIT_DIFF_COPY_SECTION);
+                let fold_key = (key.0, key.1, fold.section);
                 let mut open = expanded_sections.borrow_mut();
                 if !open.remove(&fold_key) {
                     open.insert(fold_key);
@@ -8130,7 +8520,6 @@ fn footer_time_stamp(text: String, theme: Theme) -> AnyElement {
     div()
         .flex_none()
         .h(FOOTER_BUTTON.height(&theme))
-        .px(DynamicSpacing::Base04.px(&theme))
         .flex()
         .items_center()
         .text_size(TextSize::Small.px(&theme))
@@ -8184,22 +8573,14 @@ fn render_message_footer(
     let response_text = copy_text.clone();
     let button = IconButton::glyph(
         ElementId::NamedInteger("copy-response".into(), ix as u64),
-        glyph(
-            if copied {
-                "icons/check.svg"
-            } else {
-                "icons/copy.svg"
-            },
+        copy_confirm_icon(
+            format!("response-copy-confirm-{ix}"),
+            copied,
             FOOTER_BUTTON.icon_size().px(&theme),
-            if copied {
-                theme.success
-            } else {
-                theme.text_muted
-            },
+            theme,
         ),
     )
     .size(FOOTER_BUTTON)
-    .variant(IconButtonVariant::Glass)
     .tip(tr!("transcript.copy_message"))
     .on_click(&theme, move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
@@ -8210,7 +8591,7 @@ fn render_message_footer(
         .h(FOOTER_BUTTON.height(&theme))
         .flex()
         .items_center()
-        .gap(DynamicSpacing::Base01.px(&theme))
+        .gap(DynamicSpacing::Base08.px(&theme))
         .when(align_right, |row| row.justify_end());
     // Rewind sits before the copy action: both are quiet footer affordances,
     // and the pointer path to rewind belongs where the message ends rather
@@ -8230,7 +8611,6 @@ fn render_message_footer(
             ),
         )
         .size(FOOTER_BUTTON)
-        .variant(IconButtonVariant::Glass)
         .tip(if align_right {
             tr!("transcript.rewind_to_here")
         } else {
@@ -8251,7 +8631,6 @@ fn render_message_footer(
             ),
         )
         .size(FOOTER_BUTTON)
-        .variant(IconButtonVariant::Glass)
         .tip(tr!("transcript.regenerate"))
         .on_click(&theme, move |_, window, cx| opener(ix, window, cx))
         .debug_selector(move || format!("regenerate-response-{ix}"))
@@ -8267,7 +8646,6 @@ fn render_message_footer(
             ),
         )
         .size(FOOTER_BUTTON)
-        .variant(IconButtonVariant::Glass)
         .tip(tr!("transcript.export_response_pdf"))
         .on_click(&theme, move |_, window, cx| {
             export(pdf_text.clone(), true, ix, window, cx)
@@ -8284,7 +8662,6 @@ fn render_message_footer(
             ),
         )
         .size(FOOTER_BUTTON)
-        .variant(IconButtonVariant::Glass)
         .tip(tr!("transcript.export_response_markdown"))
         .on_click(&theme, move |_, window, cx| {
             export(response_text.clone(), false, ix, window, cx)
@@ -8686,21 +9063,6 @@ fn render_turn_fold(
         )
 }
 
-fn working_wave_dots(theme: Theme, elapsed_ms: u128) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(DynamicSpacing::Base03.px(&theme))
-        .children((0..3).map(move |i| {
-            let phase = ((elapsed_ms / 180) + i as u128 * 2) % 6;
-            let on = phase < 3;
-            div()
-                .size(px(4.))
-                .rounded_full()
-                .bg(if on { theme.accent } else { theme.border })
-        }))
-}
-
 /// Reasoning is named in the live indicator; tool details already appear in
 /// the activity group above and should not be repeated here.
 fn working_activity_label(step: &Step) -> Option<String> {
@@ -8762,77 +9124,44 @@ fn render_working_indicator(
     theme: Theme,
 ) -> impl IntoElement {
     // Keep elapsed time visible during long-running work; the tool group
-    // above carries its details. Output rate rides alongside as `· 42 tok/s`.
-    let timing = match tps {
-        Some(tps) => tr!(
-            "transcript_view.working_for_with_rate",
-            duration = format_working_elapsed(elapsed),
-            rate = format_tps(tps)
-        ),
-        None => tr!(
-            "transcript_view.working_for",
-            duration = format_working_elapsed(elapsed)
-        ),
-    };
+    // above carries its details. The spinner is the one thing that moves, so
+    // the words stay readable; the output rate follows in muted ink.
+    let timing = tr!(
+        "transcript_view.working_for",
+        duration = format_working_elapsed(elapsed)
+    );
     let label = match activity {
         Some(activity) => format!("{activity} · {timing}"),
         None => timing,
     };
-    let label_size = theme.ui_px(13.5);
-    let label_line = theme.ui_px(18.);
-    // The live label carries the sidebar's running-session shimmer — the same
-    // accent band sweeping across the ink. Reduce-motion keeps the accent
-    // signal without the perpetual sweep.
-    let label_el: AnyElement = if theme.loops_paused() {
-        div()
-            .min_w_0()
-            .truncate()
-            .text_size(label_size)
-            .line_height(label_line)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.accent_text)
-            .child(label)
-            .into_any_element()
-    } else {
-        // The localized label combines elapsed time and throughput. Keep
-        // both readable when the rate changes faster than a digit can roll.
-        let text = ShimmerText::new(label, theme.text_muted, theme.accent);
-        let text = if tps.is_some() {
-            text
-        } else {
-            text.with_number("working-time")
-        };
-        text.with_animation(
-                ElementId::NamedInteger("working-shimmer".into(), 0),
-                Animation::new(looping::SHIMMER).repeat(),
-                |mut text, delta| {
-                    text.phase = delta;
-                    text
-                },
-            )
-            .into_any_element()
-    };
     div()
-        // The row needs a definite width: the shimmer paints at `width: 100%`
-        // of its wrapper, so an indefinite (shrink-to-fit) row would collapse
-        // the label — timer and all — to nothing.
         .debug_selector(|| "working-indicator".to_string())
         .w_full()
-        .h(px(22.))
+        .h(theme.ui_px(22.))
         .flex()
         .items_center()
         .gap(DynamicSpacing::Base08.px(&theme))
-        .child(working_wave_dots(theme, elapsed.as_millis()))
+        .text_size(TextSize::Default.px(&theme))
+        .child(crate::ui::prelude::running_spinner(
+            "working-spinner",
+            IconSize::Medium.px(&theme),
+            theme.text_secondary,
+            theme,
+        ))
         .child(
             div()
-                .flex_1()
                 .min_w_0()
-                .text_size(label_size)
-                .line_height(label_line)
+                .truncate()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_muted)
-                .child(label_el),
+                .text_color(theme.text_primary)
+                .child(crate::ui::text::number("working-time", label)),
         )
+        .children(tps.map(|tps| {
+            div()
+                .flex_none()
+                .text_color(theme.text_muted)
+                .child(tr!("transcript_view.tps_value", rate = format_tps(tps)))
+        }))
 }
 
 /// Compact working-elapsed form: `12s` / `5m 41s` / `1h 2m`.
@@ -9150,6 +9479,10 @@ fn file_preview_path(tool: &ToolCall) -> Option<&str> {
 }
 
 fn activity_preview(tool: &ToolCall) -> String {
+    // A search's `path` is only its scope; what it looked for comes first.
+    if let Some(search) = tool_lists::search_preview(tool) {
+        return search;
+    }
     if let Some(path) = &tool.path {
         return path.clone();
     }
@@ -9349,12 +9682,82 @@ struct InlineSpan {
     /// A bare URL the parser recognized, as opposed to a `[label](url)`
     /// link. Autolinks get an external-link mark in the rendered text.
     autolink: bool,
+    /// The picture this span stands for. Its `text` is what a line that cannot
+    /// hold one shows instead: the alt text, linked to where the picture leads.
+    image: Option<MarkdownImage>,
 }
 
+/// An image as Markdown or GitHub's HTML describes it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MarkdownImage {
+    alt: String,
+    url: String,
+    /// What a `<picture>` shows on a dark page instead (see `gh_html.rs`).
+    dark: Option<String>,
+    /// The size its tag asks for, in pixels.
+    width: Option<f32>,
+    height: Option<f32>,
+    /// `align="right"`: at the end of its line.
+    right: bool,
+}
+
+impl MarkdownImage {
+    fn url_for(&self, theme: &Theme) -> &str {
+        match &self.dark {
+            Some(dark) if theme.mode == ThemeMode::Dark => dark,
+            _ => &self.url,
+        }
+    }
+
+    /// The size it is drawn at, given the `natural` one once it is known. One
+    /// side alone sets the other through the picture's own proportions.
+    fn display_size(&self, natural: Option<gpui::Size<Pixels>>) -> Option<gpui::Size<Pixels>> {
+        let natural = natural.filter(|size| size.width > px(0.) && size.height > px(0.));
+        match (self.width, self.height, natural) {
+            (Some(width), Some(height), _) => Some(gpui::size(px(width), px(height))),
+            (Some(width), None, Some(natural)) => Some(gpui::size(
+                px(width),
+                px(width) * (natural.height / natural.width),
+            )),
+            (None, Some(height), Some(natural)) => Some(gpui::size(
+                px(height) * (natural.width / natural.height),
+                px(height),
+            )),
+            (_, _, natural) => natural,
+        }
+    }
+}
+
+/// End the span being read. The next one starts in the same style: whoever
+/// closes `**` still has to see that it was open.
 fn flush_span(spans: &mut Vec<InlineSpan>, current: &mut InlineSpan) {
     if !current.text.is_empty() {
-        spans.push(std::mem::take(current));
+        let text = std::mem::take(&mut current.text);
+        spans.push(InlineSpan {
+            text,
+            ..current.clone()
+        });
     }
+}
+
+/// The image at `at`, and the index past it.
+fn image_at(chars: &[char], at: usize) -> Option<(MarkdownImage, usize)> {
+    let line: String = chars[at..].iter().take_while(|&&c| c != '\n').collect();
+    let (image, len) = leading_image(&line)?;
+    Some((image, at + line[..len].chars().count()))
+}
+
+fn push_image(spans: &mut Vec<InlineSpan>, current: &mut InlineSpan, image: MarkdownImage) {
+    flush_span(spans, current);
+    let mut span = current.clone();
+    span.text = if image.alt.trim().is_empty() {
+        image.url.clone()
+    } else {
+        image.alt.clone()
+    };
+    span.link = Some(image.url.clone());
+    span.image = Some(image);
+    spans.push(span);
 }
 
 /// The end index (exclusive) of a bare `http://` or `https://` URL starting
@@ -9396,10 +9799,89 @@ fn autolink_end(chars: &[char], start: usize) -> Option<usize> {
     (end > start).then_some(end)
 }
 
+/// The image that opens `text`, and how many bytes it takes: Markdown
+/// `![alt](url "title")`, with optional `<…>` around the URL, or an `<img>` tag.
+fn leading_image(text: &str) -> Option<(MarkdownImage, usize)> {
+    let line = text.split('\n').next()?;
+    if let Some(rest) = line.strip_prefix("![") {
+        let close = rest.find("](")?;
+        let after = &rest[close + 2..];
+        let (raw, len) = match after.strip_prefix('<').and_then(|url| url.split_once('>')) {
+            Some((url, tail)) => (url, url.len() + 2 + tail.find(')')?),
+            None => {
+                let end = after.find(')')?;
+                (after[..end].split_whitespace().next()?, end)
+            }
+        };
+        let image = MarkdownImage {
+            alt: rest[..close].to_string(),
+            url: normalize_image_url(raw),
+            ..MarkdownImage::default()
+        };
+        return Some((image, 2 + close + 2 + len + 1));
+    }
+    if !line.starts_with("<img") {
+        return None;
+    }
+    let end = line.find('>')?;
+    let tag = &line[..end];
+    let pixels = |name| html_attr(tag, name)?.parse::<f32>().ok().filter(|size| *size > 0.);
+    let url = html_attr(tag, "src").filter(|src| !src.is_empty())?;
+    let image = MarkdownImage {
+        alt: html_attr(tag, "alt").unwrap_or_default(),
+        url: normalize_image_url(&url),
+        dark: html_attr(tag, "data-dark"),
+        width: pixels("width"),
+        height: pixels("height"),
+        right: html_attr(tag, "align").is_some_and(|side| side == "right"),
+    };
+    Some((image, end + 1))
+}
+
+/// `[label](url)` at `at`: the label, the URL, and the index past the link.
+/// Brackets in the label pair up, so an image in it does not end it.
+fn link_span(chars: &[char], at: usize) -> Option<(String, String, usize)> {
+    let mut depth = 0usize;
+    let close = (at + 1..chars.len())
+        .take_while(|&i| chars[i] != '\n')
+        .find(|&i| match chars[i] {
+            '[' => {
+                depth += 1;
+                false
+            }
+            ']' if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            ']' => true,
+            _ => false,
+        })?;
+    if chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = (close + 2..chars.len())
+        .take_while(|&i| chars[i] != '\n')
+        .find(|&i| chars[i] == ')')?;
+    let text = |range: Range<usize>| chars[range].iter().collect::<String>();
+    Some((text(at + 1..close), text(close + 2..end), end + 1))
+}
+
 /// Parse GFM inline syntax: `` `code` ``, `**bold**`, `*italic*`, `_italic_`,
-/// `~~strike~~`, `[links](url)`, and bare `http(s)://` URLs. `\*`-style
-/// escapes render literally.
+/// `~~strike~~`, `[links](url)`, images, and bare `http(s)://` URLs.
+/// `\*`-style escapes render literally.
 fn parse_inline(text: &str) -> Vec<InlineSpan> {
+    parse_inline_with(text, false)
+}
+
+/// [`parse_inline`], reading `<img>` tags too when `html`. A chat message that
+/// mentions one means the tag; a document means the picture.
+fn parse_inline_with(text: &str, html: bool) -> Vec<InlineSpan> {
+    parse_inline_in(text, html, false)
+}
+
+/// [`parse_inline_with`], for a link's label when `in_link`. A link holds
+/// styles and pictures but no other link, which also bounds the recursion.
+fn parse_inline_in(text: &str, html: bool, in_link: bool) -> Vec<InlineSpan> {
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut current = InlineSpan::default();
     let chars: Vec<char> = text.chars().collect();
@@ -9470,37 +9952,50 @@ fn parse_inline(text: &str) -> Vec<InlineSpan> {
                 }
                 i += 1;
             }
-            '[' => {
-                // Try `[label](url)` — fall back to a literal `[`.
-                let mut label_end = None;
-                let mut j = i + 1;
-                while j < chars.len() && chars[j] != '\n' {
-                    if chars[j] == ']' && j + 1 < chars.len() && chars[j + 1] == '(' {
-                        label_end = Some(j);
-                        break;
-                    }
-                    j += 1;
+            '!' if chars.get(i + 1) == Some(&'[') => match image_at(&chars, i) {
+                Some((image, end)) => {
+                    push_image(&mut spans, &mut current, image);
+                    i = end;
                 }
-                let mut matched = false;
-                if let Some(label_end) = label_end {
-                    if let Some(close) = (label_end + 2..chars.len())
-                        .take_while(|&k| chars[k] != '\n')
-                        .find(|&k| chars[k] == ')')
-                    {
-                        flush_span(&mut spans, &mut current);
-                        let mut span = current.clone();
-                        span.text = chars[i + 1..label_end].iter().collect();
-                        span.link = Some(chars[label_end + 2..close].iter().collect());
+                None => {
+                    current.text.push('!');
+                    i += 1;
+                }
+            },
+            '<' if html && chars[i..].starts_with(&['<', 'i', 'm', 'g', ' ']) => {
+                match image_at(&chars, i) {
+                    Some((image, end)) => {
+                        push_image(&mut spans, &mut current, image);
+                        i = end;
+                    }
+                    None => {
+                        current.text.push('<');
+                        i += 1;
+                    }
+                }
+            }
+            '[' if !in_link => match link_span(&chars, i) {
+                Some((label, url, end)) => {
+                    flush_span(&mut spans, &mut current);
+                    // The label has its own styles, on top of the text's around it.
+                    for mut span in parse_inline_in(&label, html, true) {
+                        span.bold |= current.bold;
+                        span.italic |= current.italic;
+                        span.strikethrough |= current.strikethrough;
+                        span.autolink = false;
+                        if span.image.as_ref().is_some_and(|image| image.alt.trim().is_empty()) {
+                            span.text = url.clone();
+                        }
+                        span.link = Some(url.clone());
                         spans.push(span);
-                        i = close + 1;
-                        matched = true;
                     }
+                    i = end;
                 }
-                if !matched {
+                None => {
                     current.text.push('[');
                     i += 1;
                 }
-            }
+            },
             'h' => {
                 // A bare URL is a link even without `[label](url)` syntax.
                 if let Some(end) = autolink_end(&chars, i) {
@@ -9617,6 +10112,56 @@ fn inline_runs(
     (body.into(), runs, links, marks)
 }
 
+/// Make each inline-code span that names a project file open it. It looks like
+/// any other code; the pointer says it opens. Underlines are for web links, so a
+/// Markdown link to a project file drops its own.
+fn link_project_files(
+    spans: &[InlineSpan],
+    runs: &mut [TextRun],
+    links: &mut Vec<(Range<usize>, String)>,
+    state: &TextSelection,
+) {
+    let mut start = 0;
+    let mut run_ix = 0;
+    for span in spans.iter().filter(|span| !span.text.is_empty()) {
+        // An autolink is two runs, the address and its arrow.
+        let run_count = if span.autolink { 2 } else { 1 };
+        let len: usize = runs[run_ix..run_ix + run_count].iter().map(|run| run.len).sum();
+        if span.code && span.link.is_none() {
+            if let Some(path) = state.file_link(&span.text) {
+                links.push((start..start + len, format!("{FILE_LINK}{path}")));
+            }
+        } else if let Some(path) = span.link.as_deref().and_then(crate::path_ref::from_link) {
+            if state.file_link(&path).is_some() {
+                runs[run_ix].underline = None;
+            }
+        }
+        start += len;
+        run_ix += run_count;
+    }
+}
+
+/// Make `el`, a file's name or its whole row, open project file `path` in the
+/// viewer, without also acting on the row it sits in. It lights up under the
+/// pointer; the caller gives the wash its room.
+fn file_link(
+    el: gpui::Div,
+    id: ElementId,
+    path: String,
+    open: FileOpener,
+    theme: Theme,
+) -> AnyElement {
+    el.id(id)
+        .rounded(Radius::Small.px(&theme))
+        .cursor_pointer()
+        .lift(&theme, Lift::glass(&theme))
+        .on_click(move |_, window, cx| {
+            open(path.clone(), FileAction::View, window, cx);
+            cx.stop_propagation();
+        })
+        .into_any_element()
+}
+
 /// Highlight colour literals in place. Text and byte offsets never change,
 /// so wrapping, selection, streaming and links keep their original layout.
 fn highlight_color_values(
@@ -9730,7 +10275,7 @@ fn hide_autolink_marks(runs: Vec<TextRun>, marks: &[Range<usize>]) -> Vec<TextRu
 /// paints the hugeicon arrow over it.
 const AUTOLINK_ARROW: &str = "\u{2197}";
 
-/// The window's default UI face (Zed's IBM Plex Sans), explicit for
+/// The window's default UI face (the bundled Inter by default), explicit for
 /// [`TextRun`] construction.
 fn ui_font() -> Font {
     Font {
@@ -9857,9 +10402,18 @@ fn paragraph_text_live(
     key: ElementId,
     theme: Theme,
     live: bool,
-) -> impl IntoElement {
-    let spans = parse_inline(text);
-    let (body, runs, links, marks) = inline_runs(&spans, weight, color, theme);
+) -> AnyElement {
+    // The transcript's text is one selectable run, so there an image reads as
+    // its alt text. A document has no selection to keep and shows the picture.
+    let document = text_scope().is_none();
+    let spans = parse_inline_with(text, document);
+    if document && spans.iter().any(|span| span.image.is_some()) {
+        return inline_flow(&spans, size, line_height, weight, color, key, theme);
+    }
+    let (body, mut runs, mut links, marks) = inline_runs(&spans, weight, color, theme);
+    if let Some(scope) = text_scope() {
+        link_project_files(&spans, &mut runs, &mut links, &scope.state.borrow());
+    }
     let (runs, links) = if text_scope().is_some_and(|scope| scope.color_swatches) {
         highlight_color_values(body.as_ref(), runs, links, live, theme)
     } else {
@@ -9933,6 +10487,128 @@ fn paragraph_text_live(
     }
 }
 
+/// Cut `spans` where a line may wrap: after each space, and around an image.
+/// One piece can hold several spans, so `**bold**,` keeps its comma.
+fn flow_pieces(spans: &[InlineSpan]) -> Vec<Vec<InlineSpan>> {
+    let mut pieces: Vec<Vec<InlineSpan>> = Vec::new();
+    let mut open = false;
+    for span in spans {
+        if span.image.is_some() {
+            pieces.push(vec![span.clone()]);
+            open = false;
+            continue;
+        }
+        // Inline code is one chip, spaces and all.
+        let words: Vec<&str> = if span.code {
+            vec![&span.text]
+        } else {
+            span.text.split_inclusive(' ').collect()
+        };
+        for word in words {
+            let part = InlineSpan {
+                text: word.to_string(),
+                ..span.clone()
+            };
+            match pieces.last_mut().filter(|_| open) {
+                Some(piece) => piece.push(part),
+                None => pieces.push(vec![part]),
+            }
+            open = span.code || !word.ends_with(' ');
+        }
+    }
+    pieces
+}
+
+/// A paragraph with pictures in its lines, as GitHub sets review badges. Text
+/// here cannot hold an image, so each word is an element of its own and the
+/// row wraps them.
+fn inline_flow(
+    spans: &[InlineSpan],
+    size: f32,
+    line_height: f32,
+    weight: FontWeight,
+    color: Hsla,
+    key: ElementId,
+    theme: Theme,
+) -> AnyElement {
+    let mut lines: Vec<Vec<InlineSpan>> = vec![Vec::new()];
+    for span in spans {
+        for (ix, text) in span.text.split('\n').enumerate() {
+            if ix > 0 {
+                lines.push(Vec::new());
+            }
+            if let Some(line) = lines.last_mut().filter(|_| !text.is_empty()) {
+                line.push(InlineSpan {
+                    text: text.to_string(),
+                    ..span.clone()
+                });
+            }
+        }
+    }
+    let mut count = 0usize;
+    let rows = lines.iter().map(|line| {
+        let mut right = false;
+        let pieces: Vec<AnyElement> = flow_pieces(line)
+            .into_iter()
+            .map(|piece| {
+                count += 1;
+                let id = format!("{key}-{count}");
+                if let Some(image) = piece.iter().find_map(|span| span.image.as_ref()) {
+                    let link = piece[0].link.as_deref().unwrap_or(&image.url);
+                    // The first one takes the free space; the rest follow it.
+                    let follows = image.right && right;
+                    let push = image.right && !std::mem::replace(&mut right, image.right);
+                    return div()
+                        .max_w_full()
+                        .when(push, |node| node.ml_auto())
+                        .when(follows, |node| node.ml(DynamicSpacing::Base06.px(&theme)))
+                        .child(render_inline_image(image, link, id, line_height, theme))
+                        .into_any_element();
+                }
+                let (body, runs, links, _) = inline_runs(&piece, weight, color, theme);
+                let text = StyledText::new(body)
+                    .with_runs(runs)
+                    .with_background_chips(inline_code_chip(&theme));
+                let word = div().flex_none().max_w_full();
+                if links.is_empty() {
+                    return word.child(text).into_any_element();
+                }
+                let ranges = links.iter().map(|(range, _)| range.clone()).collect();
+                word.child(
+                    InteractiveText::new(SharedString::from(id), text).on_click(
+                        ranges,
+                        move |range_ix, _, cx| {
+                            if let Some((_, url)) = links.get(range_ix) {
+                                cx.open_url(url);
+                            }
+                        },
+                    ),
+                )
+                .into_any_element()
+            })
+            .collect();
+        div()
+            .w_full()
+            .min_w_0()
+            .min_h(theme.ui_px(line_height))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .children(pieces)
+    });
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .whitespace_normal()
+        .text_size(theme.ui_px(size))
+        .line_height(theme.ui_px(line_height))
+        .text_color(color)
+        .children(rows.collect::<Vec<_>>())
+        .into_any_element()
+}
+
 fn md_id(ix: usize, id_namespace: u64, block_ix: usize, sub: usize) -> ElementId {
     ElementId::NamedInteger(
         "md".into(),
@@ -9966,10 +10642,51 @@ enum Block {
     /// A standalone image: a Markdown `![alt](url)` line or an HTML
     /// `<img src="…">` tag. GitHub issue screenshots usually land on their
     /// own line, so the block model is enough to render them inline.
-    Image {
-        alt: String,
-        url: String,
+    Image(MarkdownImage),
+    /// GitHub's `<details>`. `open` is how it starts out.
+    Details {
+        summary: String,
+        open: bool,
+        inner: Nested,
     },
+    /// A GitHub quote or alert, whose lists, tables and headings are its own.
+    Panel(Option<AlertKind>, Nested),
+}
+
+/// Blocks inside another block. They are numbered after the blocks around them,
+/// from `first`, so every block of a document has an index of its own: element
+/// ids and folds are keyed by it.
+#[derive(Clone, Default)]
+struct Nested {
+    first: usize,
+    blocks: Vec<Block>,
+}
+
+impl Nested {
+    /// How deep blocks nest. A GitHub body is somebody else's text, so past
+    /// this it stays plain text instead of running the stack out.
+    const MAX_DEPTH: usize = 16;
+
+    /// The blocks `text` holds, `depth` levels down.
+    fn parse(text: &str, breaks: LineBreaks, depth: usize) -> Self {
+        let blocks = if depth < Self::MAX_DEPTH {
+            parse_blocks_at(text, breaks, depth)
+        } else {
+            vec![Block::Paragraph(vec![text.to_string()])]
+        };
+        Self { first: 0, blocks }
+    }
+}
+
+/// Number the blocks nested in `blocks` from `next` on.
+fn number_nested(blocks: &mut [Block], next: &mut usize) {
+    for block in blocks {
+        if let Block::Details { inner, .. } | Block::Panel(_, inner) = block {
+            inner.first = *next;
+            *next += inner.blocks.len();
+            number_nested(&mut inner.blocks, next);
+        }
+    }
 }
 
 /// GFM column alignment parsed from a table's delimiter row.
@@ -10073,41 +10790,12 @@ fn is_rule(trimmed: &str) -> bool {
     }
 }
 
-/// Parse a line that is solely an image into `(alt, url)`.
-///
-/// Handles Markdown `![alt](url "title")` (with optional `<…>` wrapping) and
-/// the HTML `<img src="…">` form GitHub sometimes stores. Returns `None` for
-/// a line that merely contains an image among other text, so prose is never
-/// split mid-sentence.
-fn image_line(trimmed: &str) -> Option<(String, String)> {
-    let t = trimmed.trim();
-    if let Some(rest) = t.strip_prefix("![") {
-        let close = rest.find("](")?;
-        let alt = rest[..close].to_string();
-        let after = &rest[close + 2..];
-        let end = after.find(')')?;
-        // A title follows the URL after whitespace; the URL itself may be
-        // wrapped in angle brackets (Markdown's escape for spaces).
-        let raw = after[..end].trim();
-        let url = raw
-            .strip_prefix('<')
-            .and_then(|rest| rest.split('>').next())
-            .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
-        if !url.is_empty() {
-            return Some((alt, normalize_image_url(url)));
-        }
-        return None;
-    }
-    if t.starts_with("<img") {
-        let src = html_attr(t, "src")?;
-        if !src.is_empty() {
-            return Some((
-                html_attr(t, "alt").unwrap_or_default(),
-                normalize_image_url(&src),
-            ));
-        }
-    }
-    None
+/// A line that is solely an image. `None` when it also says something, so no
+/// text is lost and prose is never split mid-sentence.
+fn image_line(line: &str) -> Option<MarkdownImage> {
+    let line = line.trim();
+    let (image, len) = leading_image(line)?;
+    line[len..].trim().is_empty().then_some(image)
 }
 
 /// Rewrite GitHub's signed `private-user-images` CDN URL to the durable
@@ -10212,8 +10900,25 @@ fn task_status(body: &str) -> Option<(bool, &str)> {
 fn split_table_row(line: &str) -> Vec<String> {
     let s = line.trim();
     let s = s.strip_prefix('|').unwrap_or(s);
-    let s = s.strip_suffix('|').unwrap_or(s);
-    s.split('|').map(|cell| cell.trim().to_string()).collect()
+    let s = match s.strip_suffix('|') {
+        Some(row) if !row.ends_with('\\') => row,
+        _ => s,
+    };
+    let mut cells = vec![String::new()];
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, cells.last_mut()) {
+            // `\|` is a pipe in the cell, not its edge.
+            ('\\', Some(cell)) if chars.peek() == Some(&'|') => {
+                chars.next();
+                cell.push('|');
+            }
+            ('|', _) => cells.push(String::new()),
+            (_, Some(cell)) => cell.push(ch),
+            _ => {}
+        }
+    }
+    cells.iter().map(|cell| cell.trim().to_string()).collect()
 }
 
 /// Parse a GFM delimiter row (`| --- | :--: | ---: |`) into per-column
@@ -10273,10 +10978,83 @@ enum LineBreaks {
     /// lines between them stay as they were typed. For a message the reader
     /// wrote, who saw those lines in the composer.
     Typed,
+    /// GitHub's rule for comments: a line break is one. Its bodies come through
+    /// `gh_html.rs`, so `<details>` folds and a quote holds blocks of its own.
+    GitHub,
+}
+
+/// A line that opens a block even under a list item, in a GitHub body.
+fn opens_block(trimmed: &str) -> bool {
+    trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with('>')
+        || trimmed.starts_with("<details")
+}
+
+/// `line` without up to `indent` leading spaces.
+fn unindent(line: &str, indent: usize) -> &str {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    &line[spaces.min(indent)..]
+}
+
+/// The `<details>` that opens at `lines[at]`, and the line after it. One that
+/// never closes runs to the end, as on GitHub.
+fn details_block(lines: &[&str], at: usize, level: usize) -> (Block, usize) {
+    let indent = lines[at].len() - lines[at].trim_start().len();
+    let open = lines[at].trim() == "<details open>";
+    let mut summary = String::new();
+    let mut body: Vec<&str> = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut depth = 1usize;
+    let mut i = at + 1;
+    while i < lines.len() {
+        let line = unindent(lines[i], indent);
+        let trimmed = line.trim();
+        i += 1;
+        match fence {
+            Some(marker) => {
+                if trimmed.starts_with(marker) {
+                    fence = None;
+                }
+            }
+            None if trimmed.starts_with("```") => fence = Some("```"),
+            None if trimmed.starts_with("~~~") => fence = Some("~~~"),
+            None if trimmed == "<details>" || trimmed == "<details open>" => depth += 1,
+            None if trimmed == "</details>" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            None if summary.is_empty() && depth == 1 => {
+                if let Some(text) = trimmed
+                    .strip_prefix("<summary>")
+                    .and_then(|text| text.strip_suffix("</summary>"))
+                {
+                    summary = text.to_string();
+                    continue;
+                }
+            }
+            None => {}
+        }
+        body.push(line);
+    }
+    let block = Block::Details {
+        summary,
+        open,
+        inner: Nested::parse(&body.join("\n"), LineBreaks::GitHub, level + 1),
+    };
+    (block, i)
 }
 
 fn parse_blocks_with(text: &str, breaks: LineBreaks) -> Vec<Block> {
+    parse_blocks_at(text, breaks, 0)
+}
+
+/// [`parse_blocks_with`], for text held by `level` other blocks.
+fn parse_blocks_at(text: &str, breaks: LineBreaks, level: usize) -> Vec<Block> {
     let typed = breaks == LineBreaks::Typed;
+    let github = breaks == LineBreaks::GitHub;
     let mut blocks: Vec<Block> = Vec::new();
     let mut paragraph: Vec<String> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -10310,9 +11088,11 @@ fn parse_blocks_with(text: &str, breaks: LineBreaks) -> Vec<Block> {
                 .filter(|lang| !lang.is_empty())
                 .map(str::to_string);
             let mut body = Vec::new();
+            // Under a list item the whole block is indented, not the code.
+            let indent = if github { line.len() - trimmed.len() } else { 0 };
             i += 1;
             while i < lines.len() && !lines[i].trim_start().starts_with(marker) {
-                body.push(lines[i].to_string());
+                body.push(unindent(lines[i], indent).to_string());
                 i += 1;
             }
             i += 1; // closing fence (or EOF)
@@ -10343,9 +11123,17 @@ fn parse_blocks_with(text: &str, breaks: LineBreaks) -> Vec<Block> {
         // A line that is only an image becomes its own block, so a screenshot
         // pasted under a heading actually paints instead of rendering as a
         // stray `!` and a link.
-        if let Some((alt, url)) = image_line(trimmed) {
+        if github && matches!(trimmed.trim_end(), "<details>" | "<details open>") {
             flush_paragraph(&mut paragraph, &mut blocks);
-            blocks.push(Block::Image { alt, url });
+            let (details, next) = details_block(&lines, i, level);
+            blocks.push(details);
+            i = next;
+            continue;
+        }
+
+        if let Some(image) = image_line(trimmed) {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            blocks.push(Block::Image(image));
             i += 1;
             continue;
         }
@@ -10388,7 +11176,12 @@ fn parse_blocks_with(text: &str, breaks: LineBreaks) -> Vec<Block> {
                     None => break,
                 }
             }
+            let nested = |body: &[String]| Nested::parse(&body.join("\n"), breaks, level + 1);
             match alert_marker(&body) {
+                Some(kind) if github => {
+                    blocks.push(Block::Panel(Some(kind), nested(&body[1..])));
+                }
+                None if github => blocks.push(Block::Panel(None, nested(&body))),
                 Some(kind) => {
                     body.remove(0);
                     // Drop the blank separator line GitHub allows after the
@@ -10445,9 +11238,11 @@ fn parse_blocks_with(text: &str, breaks: LineBreaks) -> Vec<Block> {
                         },
                     ));
                     i += 1;
+                } else if github && opens_block(l.trim_start()) {
+                    break;
                 } else if l.starts_with("  ") || l.starts_with('\t') {
                     // Indented continuation of the pending item.
-                    pending.text.push(if typed { '\n' } else { ' ' });
+                    pending.text.push(if typed || github { '\n' } else { ' ' });
                     pending.text.push_str(l.trim());
                     i += 1;
                 } else {
@@ -10474,13 +11269,15 @@ fn parse_blocks_with(text: &str, breaks: LineBreaks) -> Vec<Block> {
         i += 1;
     }
     flush_paragraph(&mut paragraph, &mut blocks);
-    if typed {
+    if typed || github {
         for block in &mut blocks {
             if let Block::Paragraph(lines) = block {
                 *lines = vec![lines.join("\n")];
             }
         }
     }
+    let mut next = blocks.len();
+    number_nested(&mut blocks, &mut next);
     blocks
 }
 
@@ -10597,20 +11394,7 @@ fn render_prose(
     } else {
         parse_blocks_live((ix, id_namespace), text)
     };
-    let gaps: Vec<f32> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, block)| {
-            // Space adds to the gap between its neighbours; it has none itself.
-            let prev = blocks[..i]
-                .iter()
-                .rfind(|prev| !matches!(prev, Block::Space(_)));
-            match (prev, block) {
-                (None, _) | (_, Block::Space(_)) => 0.0,
-                (Some(prev), _) => block_gap(prev, block),
-            }
-        })
-        .collect();
+    let gaps = block_gaps(&blocks);
     div().w_full().min_w_0().flex().flex_col().children(
         blocks
             .iter()
@@ -10670,14 +11454,82 @@ pub(crate) fn render_markdown_document(
     id_namespace: u64,
     theme: Theme,
 ) -> impl IntoElement + use<> {
+    // Nothing opened in it is remembered.
+    let expanded = ExpandedBlocks::default();
+    render_document(text, LineBreaks::Markdown, ix, id_namespace, expanded, theme)
+}
+
+/// [`render_markdown_document`] for a body from GitHub, laid out as GitHub does
+/// (see [`LineBreaks::GitHub`]). `folds` keeps what the reader opened in it from
+/// one draw to the next.
+pub(crate) fn render_github_document(
+    text: &str,
+    ix: usize,
+    id_namespace: u64,
+    folds: &ExpandedBlocks,
+    theme: Theme,
+) -> impl IntoElement + use<> {
+    render_document(text, LineBreaks::GitHub, ix, id_namespace, folds.clone(), theme)
+}
+
+/// [`render_markdown_document`] for a review comment. What a person `typed`
+/// keeps its line breaks, as their messages do in the transcript. The buttons
+/// in it scroll into view when the keyboard reaches them, `covered` below the
+/// top of their list. `folds` is what the reader has opened in it.
+pub(crate) fn render_review_comment(
+    text: &str,
+    typed: bool,
+    covered: Pixels,
+    ix: usize,
+    id_namespace: u64,
+    folds: CommentFolds,
+    theme: Theme,
+) -> impl IntoElement + use<> {
+    let breaks = if typed {
+        LineBreaks::Typed
+    } else {
+        LineBreaks::Markdown
+    };
+    let before = REVEAL_COPY.replace(Some(covered));
+    let toggled = ON_TOGGLE.replace(Some(folds.toggled));
+    let document = render_document(text, breaks, ix, id_namespace, folds.expanded, theme);
+    REVEAL_COPY.set(before);
+    ON_TOGGLE.set(toggled);
+    document
+}
+
+/// What is open in a review comment. Its owner keeps `expanded` from one draw to
+/// the next, and measures the comment's row again when `toggled` is called.
+pub(crate) struct CommentFolds {
+    pub expanded: ExpandedBlocks,
+    pub toggled: OnToggle,
+}
+
+type OnToggle = Rc<dyn Fn(&mut gpui::App)>;
+
+thread_local! {
+    /// Set while a review comment is built: [`CommentFolds::toggled`].
+    static ON_TOGGLE: RefCell<Option<OnToggle>> = const { RefCell::new(None) };
+    /// Set while a review comment is built: how much of the top of its list is
+    /// covered. Its copy buttons then scroll into view for the keyboard.
+    static REVEAL_COPY: Cell<Option<Pixels>> = const { Cell::new(None) };
+}
+
+fn render_document(
+    text: &str,
+    breaks: LineBreaks,
+    ix: usize,
+    id_namespace: u64,
+    expanded: ExpandedBlocks,
+    theme: Theme,
+) -> impl IntoElement + use<> {
     let copied: CopiedSections = Rc::new(RefCell::new(HashMap::new()));
-    let expanded: ExpandedBlocks = Rc::new(RefCell::new(HashSet::new()));
     // Not collapsible: the page has no persistent fold state for a document
     // preview, and a fold control that could not remember its state would be
     // a broken affordance.
     render_prose(
         text,
-        LineBreaks::Markdown,
+        breaks,
         ix,
         id_namespace,
         theme,
@@ -10690,11 +11542,29 @@ pub(crate) fn render_markdown_document(
     )
 }
 
+/// The space above each of `blocks`.
+fn block_gaps(blocks: &[Block]) -> Vec<f32> {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(i, block)| {
+            // Space adds to the gap between its neighbours; it has none itself.
+            let prev = blocks[..i]
+                .iter()
+                .rfind(|prev| !matches!(prev, Block::Space(_)));
+            match (prev, block) {
+                (None, _) | (_, Block::Space(_)) => 0.0,
+                (Some(prev), _) => block_gap(prev, block),
+            }
+        })
+        .collect()
+}
+
 /// Vertical space to place *above* `next`, given `prev`. More room above a
 /// heading than below it, tight joins for lists and their introducer, and a
 /// clear break around code and tables (the brief's rhythm table).
 fn block_gap(prev: &Block, next: &Block) -> f32 {
-    use Block::{Alert, Code, Heading, Image, List, Paragraph, Quote, Rule, Table};
+    use Block::{Alert, Code, Details, Heading, Image, List, Panel, Paragraph, Quote, Rule, Table};
     match (prev, next) {
         (_, Heading(..)) => 20.0,
         (Heading(..), _) => 8.0,
@@ -10705,9 +11575,12 @@ fn block_gap(prev: &Block, next: &Block) -> f32 {
         (List(..), _) => 14.0,
         (_, Quote(..)) | (Quote(..), _) => 12.0,
         (_, Alert(..)) | (Alert(..), _) => 12.0,
+        (_, Panel(..)) | (Panel(..), _) => 12.0,
+        (Details { .. }, Details { .. }) => 8.0,
+        (_, Details { .. }) | (Details { .. }, _) => 14.0,
         (_, Table { .. }) | (Table { .. }, _) => 14.0,
         (Rule, _) => 14.0,
-        (_, Image { .. }) | (Image { .. }, _) => 14.0,
+        (_, Image(..)) | (Image(..), _) => 14.0,
         _ => 10.0,
     }
 }
@@ -10725,6 +11598,32 @@ fn render_block(
     settled: bool,
     scroller: MessageScrollerState,
 ) -> AnyElement {
+    let render_nested = |inner: &Nested| {
+        let gaps = block_gaps(&inner.blocks);
+        inner
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(at, block)| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when(gaps[at] > 0., |node| node.mt(px(gaps[at])))
+                    .child(render_block(
+                        block,
+                        ix,
+                        id_namespace,
+                        inner.first + at,
+                        theme,
+                        copied_sections.clone(),
+                        expanded_blocks.clone(),
+                        collapsible,
+                        settled,
+                        scroller.clone(),
+                    ))
+            })
+            .collect::<Vec<_>>()
+    };
     match block {
         Block::Paragraph(lines) => paragraph_text_live(
             &lines.join(" "),
@@ -10738,23 +11637,23 @@ fn render_block(
         )
         .into_any_element(),
         Block::Heading(level, text) => {
-            let (size, line_height, color) = match level {
-                1 => (20., 30., theme.text_primary),
-                2 => (18., 28., theme.text_primary),
-                3 => (16., 26., theme.text_primary),
-                4 => (15., 24., theme.text_primary),
-                _ => (14., 24., theme.text_secondary),
-            };
-            paragraph_text(
-                text,
-                size,
-                line_height,
-                FontWeight::SEMIBOLD,
-                color,
-                md_id(ix, id_namespace, block_ix, 0),
-                theme,
-            )
-            .into_any_element()
+            let (size, line_height, color) = heading_style(*level, theme);
+            div()
+                .id(ElementId::Name(
+                    format!("heading-{}", md_id(ix, id_namespace, block_ix, 0)).into(),
+                ))
+                .role(gpui::Role::Heading)
+                .aria_level(usize::from(*level))
+                .child(paragraph_text(
+                    text,
+                    size,
+                    line_height,
+                    FontWeight::SEMIBOLD,
+                    color,
+                    md_id(ix, id_namespace, block_ix, 0),
+                    theme,
+                ))
+                .into_any_element()
         }
         Block::Code(language, lines) => render_code_block(
             language.as_deref(),
@@ -10778,16 +11677,55 @@ fn render_block(
         Block::Alert(kind, lines) => {
             render_alert(*kind, lines, ix, id_namespace, block_ix, theme).into_any_element()
         }
-        Block::Quote(lines) => div()
-            .w_full()
-            .min_w_0()
-            .border_l_2()
-            .border_color(theme.text_muted)
-            .bg(theme.overlay)
-            .rounded_r(Radius::Large.px(&theme))
-            .pl(px(14.))
-            .pr(DynamicSpacing::Base12.px(&theme))
-            .py(DynamicSpacing::Base08.px(&theme))
+        Block::Panel(kind, inner) => match kind {
+            Some(kind) => alert_frame(*kind, theme),
+            None => quote_frame(theme),
+        }
+        .child(div().w_full().min_w_0().children(render_nested(inner)))
+        .into_any_element(),
+        Block::Details {
+            summary,
+            open,
+            inner,
+        } => {
+            let fold = (ix, id_namespace, block_ix);
+            // The set holds what the reader changed from how it starts out.
+            let open = *open != expanded_blocks.borrow().contains(&fold);
+            let toggled = ON_TOGGLE.with_borrow(Clone::clone);
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(details_summary(summary, open, fold, theme).on_click({
+                    let expanded_blocks = expanded_blocks.clone();
+                    let scroller = scroller.clone();
+                    move |_, _, cx| {
+                        let mut folds = expanded_blocks.borrow_mut();
+                        if !folds.remove(&fold) {
+                            folds.insert(fold);
+                        }
+                        drop(folds);
+                        scroller.remeasure_toggle(ix);
+                        if let Some(toggled) = &toggled {
+                            toggled(cx);
+                        }
+                        cx.refresh_windows();
+                    }
+                }))
+                .when(open && !inner.blocks.is_empty(), |node| {
+                    node.child(
+                        div()
+                            .debug_selector(move || format!("details-body-{ix}-{block_ix}"))
+                            .w_full()
+                            .min_w_0()
+                            .pt(DynamicSpacing::Base08.px(&theme))
+                            .children(render_nested(inner)),
+                    )
+                })
+                .into_any_element()
+        }
+        Block::Quote(lines) => quote_frame(theme)
             .flex()
             .flex_col()
             .gap(DynamicSpacing::Base04.px(&theme))
@@ -10823,9 +11761,97 @@ fn render_block(
         } => {
             render_table(header, rows, aligns, ix, id_namespace, block_ix, theme).into_any_element()
         }
-        Block::Image { alt, url } => {
-            render_markdown_image(alt, url, ix, id_namespace, block_ix, 0, theme).into_any_element()
+        Block::Image(image) => {
+            render_markdown_image(image, ix, id_namespace, block_ix, 0, theme).into_any_element()
         }
+    }
+}
+
+/// The card a quote sits on.
+fn quote_frame(theme: Theme) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .border_l_2()
+        .border_color(theme.text_muted)
+        .bg(theme.overlay)
+        .rounded_r(Radius::Large.px(&theme))
+        .pl(px(14.))
+        .pr(DynamicSpacing::Base12.px(&theme))
+        .py(DynamicSpacing::Base08.px(&theme))
+}
+
+/// The line that opens and closes a `<details>`. Its text is a heading's when
+/// the summary holds one.
+fn details_summary(
+    summary: &str,
+    open: bool,
+    (ix, id_namespace, block_ix): (usize, u64, usize),
+    theme: Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let (level, text) = heading_line(summary).unwrap_or((0, summary.to_string()));
+    let (size, line_height, color) = match level {
+        0 => (14., 26., theme.text_primary),
+        level => heading_style(level, theme),
+    };
+    let name: String = parse_inline_with(&text, true)
+        .into_iter()
+        .map(|span| span.text)
+        .collect();
+    div()
+        .id(ElementId::Name(
+            format!("details-{ix}-{id_namespace}-{block_ix}").into(),
+        ))
+        .debug_selector(move || format!("details-{ix}-{block_ix}"))
+        .role(gpui::Role::Button)
+        .aria_label(name)
+        .aria_expanded(open)
+        .tab_index(0)
+        .focus_ring_reserved(&theme)
+        .rounded(Radius::Small.px(&theme))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(DynamicSpacing::Base06.px(&theme))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_none()
+                .h(theme.ui_px(line_height))
+                .flex()
+                .items_center()
+                .child(disclosure_chevron(
+                    format!("details-caret-{ix}-{id_namespace}-{block_ix}"),
+                    open,
+                    IconSize::XSmall.px(&theme),
+                    theme.text_muted,
+                    &theme,
+                )),
+        )
+        .child(div().flex_1().min_w_0().child(paragraph_text(
+            &text,
+            size,
+            line_height,
+            if level == 0 {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::SEMIBOLD
+            },
+            color,
+            md_id(ix, id_namespace, block_ix, 0),
+            theme,
+        )))
+}
+
+/// A heading's text size, line height and ink.
+fn heading_style(level: u8, theme: Theme) -> (f32, f32, Hsla) {
+    match level {
+        1 => (20., 30., theme.text_primary),
+        2 => (18., 28., theme.text_primary),
+        3 => (16., 26., theme.text_primary),
+        4 => (15., 24., theme.text_primary),
+        _ => (14., 24., theme.text_secondary),
     }
 }
 
@@ -10939,8 +11965,8 @@ fn markdown_image_source(url: SharedString) -> ImageSource {
         let resource = gpui::Resource::Uri(gpui::SharedUri::from(url.to_string()));
         let result = window.use_asset::<gpui::ImgResourceLoader>(&resource, cx)?;
         if let Ok(image) = &result {
-            let size = image.size(0);
-            let size = gpui::size(px(size.width.0 as f32), px(size.height.0 as f32));
+            // Not the bitmap's size: an SVG is drawn at twice its own.
+            let size = image.render_size(0);
             let fresh = MARKDOWN_IMAGE_SIZES
                 .with(|sizes| sizes.borrow_mut().insert(url.clone(), size).is_none());
             let released = MARKDOWN_IMAGE_BITMAPS
@@ -10979,8 +12005,7 @@ fn markdown_image_max_w(natural: gpui::Size<Pixels>, max_h: Pixels) -> Option<(P
 /// non-HTTPS URL) the alt text and an explicit Open action take its place.
 /// Local-file and data URLs never load and never open.
 fn render_markdown_image(
-    alt: &str,
-    url: &str,
+    image: &MarkdownImage,
     ix: usize,
     id_namespace: u64,
     block_ix: usize,
@@ -10988,7 +12013,8 @@ fn render_markdown_image(
     theme: Theme,
 ) -> impl IntoElement {
     let open_selector = format!("markdown-image-open-{ix}-{id_namespace}-{block_ix}-{sub}");
-    let open_url = markdown_image_open_url(url);
+    let alt = image.alt.as_str();
+    let open_url = markdown_image_open_url(image.url_for(&theme));
     let open_action = {
         let open_url = open_url.clone();
         move || {
@@ -11028,6 +12054,7 @@ fn render_markdown_image(
     let alt = alt.to_string();
     let image_selector = format!("markdown-image-{ix}-{id_namespace}-{block_ix}-{sub}");
     let loading_h = theme.rems(MARKDOWN_IMAGE_LOADING_H_REMS);
+    let display_size = markdown_image_size(&url).and_then(|size| image.display_size(Some(size)));
     let image = img(markdown_image_source(SharedString::from(url.clone())))
         .size_full()
         .object_fit(ObjectFit::Contain)
@@ -11053,20 +12080,77 @@ fn render_markdown_image(
             alt.clone()
         })
         .on_click(move |_, _, cx| cx.open_url(&open_url));
-    let frame = match markdown_image_size(&url)
-        .and_then(|natural| markdown_image_max_w(natural, theme.rems(MARKDOWN_IMAGE_MAX_H_REMS)))
+    let frame = match display_size
+        .and_then(|size| markdown_image_max_w(size, theme.rems(MARKDOWN_IMAGE_MAX_H_REMS)))
     {
-        Some((max_w, ratio)) => {
-            let mut frame = frame.max_w(max_w);
-            // The height follows the width through the image's own ratio.
-            frame.style().aspect_ratio = Some(ratio);
-            frame
-        }
+        // Its own width, narrowed to the column, and never the column's width
+        // capped at its own: the height follows the width as it was set, so
+        // that left a badge a column's width of empty space.
+        Some((width, ratio)) => frame.w(width).max_w_full().aspect_ratio(ratio),
         // Not loaded yet (or it failed): no box of our own, so the loading
         // bar and the fallback card size themselves.
         None => frame,
     };
     column.child(frame.child(image))
+}
+
+/// An image in a line of text, at its own size; a click opens `link`. Where it
+/// cannot be shown its alt text stands in, as a link.
+fn render_inline_image(
+    image: &MarkdownImage,
+    link: &str,
+    id: String,
+    line_height: f32,
+    theme: Theme,
+) -> AnyElement {
+    let label = if image.alt.trim().is_empty() {
+        link.to_string()
+    } else {
+        image.alt.clone()
+    };
+    let fallback = {
+        let label = label.clone();
+        move || {
+            div()
+                .text_color(theme.accent_text)
+                .underline()
+                .child(label.clone())
+                .into_any_element()
+        }
+    };
+    let target = markdown_image_open_url(link);
+    let selector = format!("inline-image-{id}");
+    let frame = div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .max_w_full()
+        .tip(label)
+        .when_some(target, |frame, target| {
+            frame.cursor_pointer().on_click(move |_, _, cx| cx.open_url(&target))
+        });
+    let Some(url) = markdown_image_open_url(image.url_for(&theme)) else {
+        return frame.child(fallback()).into_any_element();
+    };
+    let size = image
+        .display_size(markdown_image_size(&url))
+        .and_then(|size| markdown_image_max_w(size, theme.rems(MARKDOWN_IMAGE_MAX_H_REMS)));
+    let frame = match size {
+        Some((width, ratio)) => frame.w(width).aspect_ratio(ratio),
+        None => frame,
+    };
+    // Badge-sized until the picture says otherwise, so a line rarely moves.
+    let loading = theme.ui_px(line_height * 0.7);
+    frame
+        .child(
+            img(markdown_image_source(url.into()))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .with_loading(move || {
+                    crate::ui::feedback::skeleton_bar(loading, loading, &theme).into_any_element()
+                })
+                .with_fallback(fallback),
+        )
+        .into_any_element()
 }
 
 /// Normalize the URL handed to the OS opener, rejecting malformed targets and
@@ -11118,6 +12202,24 @@ fn render_alert(
     block_ix: usize,
     theme: Theme,
 ) -> impl IntoElement {
+    alert_frame(kind, theme).children(lines.iter().enumerate().map(move |(sub, line)| {
+        render_container_line(
+            line,
+            ix,
+            id_namespace,
+            block_ix,
+            sub,
+            14.,
+            26.,
+            FontWeight::NORMAL,
+            theme.assistant_text,
+            theme,
+        )
+    }))
+}
+
+/// An alert's tinted card and its label; the caller adds the body.
+fn alert_frame(kind: AlertKind, theme: Theme) -> gpui::Div {
     let color = kind.color(theme);
     div()
         .w_full()
@@ -11144,20 +12246,6 @@ fn render_alert(
                         .child(kind.label()),
                 ),
         )
-        .children(lines.iter().enumerate().map(move |(sub, line)| {
-            render_container_line(
-                line,
-                ix,
-                id_namespace,
-                block_ix,
-                sub,
-                14.,
-                26.,
-                FontWeight::NORMAL,
-                theme.assistant_text,
-                theme,
-            )
-        }))
 }
 
 /// Render one line inside a quote or alert. A standalone image line (GitHub
@@ -11176,8 +12264,8 @@ fn render_container_line(
     color: Hsla,
     theme: Theme,
 ) -> AnyElement {
-    if let Some((alt, url)) = image_line(line) {
-        return render_markdown_image(&alt, &url, ix, id_namespace, block_ix, sub, theme)
+    if let Some(image) = image_line(line) {
+        return render_markdown_image(&image, ix, id_namespace, block_ix, sub, theme)
             .into_any_element();
     }
     paragraph_text(
@@ -11211,7 +12299,7 @@ fn render_list_item(
                 "•".to_string()
             };
             div()
-                .text_size(TextSize::Default.px(&theme))
+                .text_size(TextSize::Reading.px(&theme))
                 .line_height(theme.ui_px(26.))
                 .text_color(if item.ordered {
                     theme.text_primary
@@ -11491,8 +12579,9 @@ fn code_copy_button(
         .borrow()
         .get(&(ix, block_key, CODE_COPY_SECTION))
         .is_some_and(|at| at.elapsed() < COPY_FEEDBACK);
-    IconButton::glyph(
-        ElementId::NamedInteger("copy-code".into(), (ix as u64) << 32 | block_key as u64),
+    let id = (ix as u64) << 32 | block_key as u64;
+    let button = IconButton::glyph(
+        ElementId::NamedInteger("copy-code".into(), id),
         copy_confirm_icon(
             format!("code-copy-confirm-{ix}-{block_key}"),
             copied,
@@ -11501,7 +12590,6 @@ fn code_copy_button(
         ),
     )
     .size(CODE_COPY_BUTTON)
-    .variant(IconButtonVariant::Glass)
     .tip(tr!("transcript.copy_code"))
     .on_click(&theme, move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
@@ -11509,8 +12597,17 @@ fn code_copy_button(
             .borrow_mut()
             .insert((ix, block_key, CODE_COPY_SECTION), Instant::now());
         cx.refresh_windows();
-    })
-    .into_any_element()
+    });
+    match REVEAL_COPY.get() {
+        Some(covered) => crate::ui::list::RevealOnFocus::new(
+            ElementId::NamedInteger("copy-code-reveal".into(), id),
+            button.tab_index(0),
+        )
+        .below(covered)
+        .ringed()
+        .into_any_element(),
+        None => button.into_any_element(),
+    }
 }
 
 /// One code block's body: syntax-highlighted monospace lines that scroll
@@ -11672,6 +12769,7 @@ fn render_mermaid_block(
     } else {
         tr!("transcript_view.show_source")
     };
+    let toggled = ON_TOGGLE.with_borrow(Clone::clone);
     let toggle_body = div()
         .id(ElementId::NamedInteger(
             "diagram-source".into(),
@@ -11700,6 +12798,9 @@ fn render_mermaid_block(
             }
             drop(open);
             scroller.remeasure_toggle(ix);
+            if let Some(toggled) = &toggled {
+                toggled(cx);
+            }
             cx.refresh_windows();
         });
     let toggle = crate::motion::fade(
@@ -11868,6 +12969,17 @@ fn mono_font() -> Font {
     }
 }
 
+/// How many characters of a cell show: a link's address does not.
+fn visible_chars(cell: &str) -> usize {
+    if !cell.contains("](") && !cell.contains("<img") {
+        return cell.chars().count();
+    }
+    parse_inline_with(cell, true)
+        .iter()
+        .map(|span| span.text.chars().count())
+        .sum()
+}
+
 /// Shared sizing policy for both the cells and the strip-breakout decision.
 /// Columns follow their content, with a readable baseline and a wrapping cap.
 /// The narrowest a Markdown table column shrinks to before the table scrolls.
@@ -11880,12 +12992,9 @@ fn table_column_widths(header: &[String], rows: &[Vec<String>]) -> Vec<f32> {
     let mut widths = vec![96f32; columns];
     for (col, width) in widths.iter_mut().enumerate() {
         let mut longest = 4usize;
-        if let Some(cell) = header.get(col) {
-            longest = longest.max(cell.chars().count());
-        }
-        for row in rows {
-            if let Some(cell) = row.get(col) {
-                longest = longest.max(cell.chars().count());
+        for cell in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
+            if let Some(cell) = cell.get(col) {
+                longest = longest.max(visible_chars(cell));
             }
         }
         *width = (longest as f32 * 6.8 + 28.).clamp(96., 340.);
@@ -12123,6 +13232,7 @@ pub(crate) fn render_changed_files(
     expanded_files: Rc<RefCell<HashSet<usize>>>,
     scroller: MessageScrollerState,
     review_changes: Option<(usize, ReviewOpener)>,
+    text_selection: &TextSelectionState,
 ) -> impl IntoElement {
     const EXPANDED_PREVIEW_LIMIT: usize = 12;
     let additions: u64 = files.iter().map(|(_, added, _)| *added).sum();
@@ -12151,51 +13261,91 @@ pub(crate) fn render_changed_files(
     );
     for (file_ix, (path, added, removed)) in files.iter().take(visible).enumerate() {
         let label = workspace_relative_path(path, workspace);
-        rows = rows.child(
-            div()
-                // Only the files "Show more" adds fade in.
-                .opacity(if file_ix < CHANGED_FILES_PREVIEW_LIMIT {
-                    1.
-                } else {
-                    arrival
-                })
-                .h(px(32.))
-                .px(px(14.))
-                .flex()
-                .items_center()
-                .gap(DynamicSpacing::Base08.px(&theme))
-                .child(file_glyph(
-                    path,
-                    theme.mode == ThemeMode::Dark,
-                    nerd,
-                    IconSize::Medium.px(&theme),
-                    file_badge(path, theme),
-                ))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(TextSize::Small.px(&theme))
-                        .line_height(theme.ui_px(16.))
-                        .text_color(theme.text_secondary)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(TextSize::XSmall.px(&theme))
-                        .text_color(theme.success)
-                        .child(crate::ui::text::number(("file-added", file_ix), format!("+{added}"))),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(TextSize::XSmall.px(&theme))
-                        .text_color(theme.error)
-                        .child(crate::ui::text::number(("file-removed", file_ix), format!("-{removed}"))),
+        let (folder, name) = match label.rsplit_once('/') {
+            Some((folder, name)) => (folder.to_string(), name.to_string()),
+            None => (String::new(), label),
+        };
+        let name = div()
+            .flex_none()
+            .max_w_full()
+            .truncate()
+            .text_size(TextSize::Default.px(&theme))
+            .line_height(theme.ui_px(18.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_primary)
+            .child(name);
+        let link = {
+            let state = text_selection.borrow();
+            state.file_link(path).zip(state.files.clone())
+        };
+        let row = div()
+            // Only the files "Show more" adds fade in.
+            .opacity(if file_ix < CHANGED_FILES_PREVIEW_LIMIT {
+                1.
+            } else {
+                arrival
+            })
+            .h(px(32.))
+            // Inset so a hovered row's wash clears the card's edge; the two
+            // together put the content on the header's 14px.
+            .mx(DynamicSpacing::Base06.px(&theme))
+            .px(px(14.) - DynamicSpacing::Base06.px(&theme))
+            .flex()
+            .items_center()
+            .gap(DynamicSpacing::Base08.px(&theme))
+            .child(file_glyph(
+                path,
+                theme.mode == ThemeMode::Dark,
+                nerd,
+                IconSize::Medium.px(&theme),
+                file_badge(path, theme),
+            ))
+            // The name leads and the folder follows in muted ink: files
+            // are told apart by name, and a long folder truncates first.
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_baseline()
+                    .gap(DynamicSpacing::Base08.px(&theme))
+                    .child(name)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child(folder),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(TextSize::XSmall.px(&theme))
+                    .text_color(theme.success)
+                    .child(crate::ui::text::number(("file-added", file_ix), format!("+{added}"))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(TextSize::XSmall.px(&theme))
+                    .text_color(theme.error)
+                    .child(crate::ui::text::number(("file-removed", file_ix), format!("-{removed}"))),
+            );
+        rows = rows.child(match link {
+            Some((path, open)) => file_link(
+                row.debug_selector(move || format!("changed-file-{message_ix}-{file_ix}")),
+                ElementId::NamedInteger(
+                    "changed-file".into(),
+                    (message_ix as u64) << 16 | file_ix as u64,
                 ),
-        );
+                path,
+                open,
+                theme,
+            ),
+            None => row.into_any_element(),
+        });
     }
 
     // Review affordance: opens the changed-files diff in the right side
@@ -12205,14 +13355,9 @@ pub(crate) fn render_changed_files(
                 "review-changes".into(),
                 message_ix as u64,
             ), ButtonVariant::Secondary)
-.size(ButtonSize::Medium)
-.render(&theme)
-        .child(glyph(
-            "icons/file-diff.svg",
-            ButtonSize::Medium.icon_size().px(&theme),
-            theme.text_muted,
-        ))
-        .child(tr!("transcript_view.review"))
+        .size(ButtonSize::Medium)
+        .label(tr!("transcript_view.review"))
+        .render(&theme)
         .on_click(move |_, window, cx| review(turn, window, cx))
     });
 
@@ -12378,6 +13523,7 @@ pub(crate) fn activity_icon(name: &str) -> &'static str {
         "todo" | "todo_write" | "plan" | "update_plan" => "icons/tools/todo.svg",
         "notebook" | "eval" | "execute_code" | "codemode" => "icons/tools/code.svg",
         "tool_search" => "icons/tools/search.svg",
+        name if review_rows::is_ours(name) => "icons/chat.svg",
         name if name.starts_with("mcp") || name.contains("mcp_resource") => "icons/tools/mcp.svg",
         _ => "icons/tools/tool.svg",
     }
@@ -12545,6 +13691,21 @@ fn activity_glyph_size(theme: &Theme) -> Pixels {
 /// their glyphs, labels and carets hold one column down the turn.
 fn activity_row_height(theme: &Theme) -> Pixels {
     ButtonSize::Medium.height(theme)
+}
+
+/// One mark at the end of a tool call's header: its state, then its caret.
+/// Every card ends with these two, so both hold one column down the turn
+/// however long the text before them is.
+fn activity_end_mark(
+    selector: impl FnOnce() -> String,
+    mark: impl IntoElement,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex_none()
+        .w(IconSize::XSmall.px(theme))
+        .debug_selector(selector)
+        .child(mark)
 }
 
 /// A settled activity row: no fill, no frost — only the inspector radius so
@@ -12766,8 +13927,8 @@ mod tests {
 
     /// The reader's bubble is the same material as the cards around it: it
     /// frosts wherever an inspector card frosts — dark palettes over the bare
-    /// workbench included, not only under wallpaper glass — draws no outline,
-    /// and falls back to the opaque `surface_elevated` everywhere else.
+    /// workbench included, not only under wallpaper glass — and falls back to the opaque `surface_elevated` everywhere else, where only the Orbit
+    /// pair outlines it.
     #[test]
     fn user_bubble_frosts_wherever_the_cards_do() {
         for base in [Theme::dark(), Theme::light()] {
@@ -12782,14 +13943,18 @@ mod tests {
                 let mut row = user_message_bubble("hi", theme, None);
                 let style = row.style();
                 assert_eq!(style.background, Some(fill.into()));
-                assert_ne!(style.border_color, Some(theme.hairline()), "no outline");
                 match theme.floating_glass_sigma() {
                     Some(sigma) => {
                         assert_eq!(style.border_color, Some(gpui::backdrop_blur_marker(sigma)));
                         assert!(fill.a < 1.0, "the bubble lets the frost through");
                     }
                     None => {
-                        assert_eq!(style.border_color, Some(gpui::transparent_black()));
+                        let edge = if theme.has_ink_states() {
+                            theme.border
+                        } else {
+                            gpui::transparent_black()
+                        };
+                        assert_eq!(style.border_color, Some(edge));
                         assert_eq!(fill, theme.surface_elevated, "opaque where nothing frosts");
                     }
                 }
@@ -12816,12 +13981,10 @@ mod tests {
                     (false, _) if theme.floating_glass_sigma().is_some() => {
                         theme.inspector_fill(theme.surface_secondary)
                     }
+                    (false, _) if theme.has_ink_states() => theme.surface_secondary,
                     (false, _) => theme.overlay,
                 };
                 assert_eq!(frosted_transcript_fill(theme), expected);
-                if !active && theme.mode == ThemeMode::Light {
-                    assert_eq!(frosted_transcript_fill(theme), theme.overlay);
-                }
             }
         }
     }
@@ -13227,6 +14390,7 @@ mod tests {
         let message = |output: u64, text: &str| ChatMessage {
             user: false,
             summary: None,
+            shell: None,
             steps: vec![Step {
                 text: text.into(),
                 usage: (output > 0).then_some(MessageUsage {
@@ -13287,6 +14451,7 @@ mod tests {
         let message = |steps: Vec<Step>| ChatMessage {
             user: false,
             summary: None,
+            shell: None,
             steps,
             images: Vec::new(),
             elapsed: None,
@@ -13373,6 +14538,7 @@ mod tests {
                     Rc::default(),
                     self.scroller.clone(),
                     None,
+                    &Rc::new(RefCell::new(TextSelection::new())),
                 ))
             }
         }
@@ -13463,6 +14629,12 @@ mod tests {
         for id in theme::ThemeId::ALL {
             let theme = Theme::for_id(id).with_wallpaper(theme::SurfaceTreatment::OPAQUE);
             if theme.floating_glass_sigma().is_some() {
+                continue;
+            }
+            // The Orbit pair's light half is white on white: a line parts it.
+            if theme.has_ink_states() {
+                let mut card = changed_files_surface(div(), theme);
+                assert_eq!(card.style().border_color, Some(theme.border), "{id:?}");
                 continue;
             }
             let plate = frosted_transcript_fill(theme);
@@ -14078,6 +15250,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "a".into(),
                     ..Step::default()
@@ -14091,6 +15264,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "b".into(),
                     ..Step::default()
@@ -14104,6 +15278,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "c".into(),
                     ..Step::default()
@@ -14117,6 +15292,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "d".into(),
                     ..Step::default()
@@ -14139,6 +15315,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "a".into(),
                     ..Step::default()
@@ -14152,6 +15329,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "b".into(),
                     ..Step::default()
@@ -14165,6 +15343,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "c".into(),
                     ..Step::default()
@@ -14178,6 +15357,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "d".into(),
                     ..Step::default()
@@ -14217,6 +15397,149 @@ mod tests {
         assert_eq!(spans[3].text, "code");
         assert_eq!(spans[5].link.as_deref(), Some("https://a.b"));
         assert_eq!(spans[5].text, "x");
+    }
+
+    #[test]
+    fn a_style_ends_where_it_is_closed() {
+        let styles: Vec<_> = parse_inline("a **b** c *d* e ~~f~~ g")
+            .into_iter()
+            .map(|span| (span.text, span.bold, span.italic, span.strikethrough))
+            .collect();
+        let plain = |text: &str| (text.to_string(), false, false, false);
+        assert_eq!(
+            styles,
+            [
+                plain("a "),
+                ("b".to_string(), true, false, false),
+                plain(" c "),
+                ("d".to_string(), false, true, false),
+                plain(" e "),
+                ("f".to_string(), false, false, true),
+                plain(" g"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_label_keeps_its_own_styles_and_images() {
+        let spans = parse_inline("[1] see [`b8c5a1b` **now**](https://x.dev) end");
+        assert_eq!(spans[0].text, "[1] see ");
+        assert!(spans[0].link.is_none());
+        assert_eq!(spans[1].text, "b8c5a1b");
+        assert!(spans[1].code && spans[1].link.is_some());
+        assert!(spans[3].bold && spans[3].link.is_some());
+        assert_eq!(spans[4].text, " end");
+        assert!(spans[4].link.is_none());
+
+        let badge = "[<img alt=\"Fix\" src=\"https://b.dev/f.svg\" height=\"24\" align=\"right\" data-dark=\"https://b.dev/d.svg\">](https://x.dev)";
+        let spans = parse_inline_with(badge, true);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].link.as_deref(), Some("https://x.dev"));
+        let image = spans[0].image.as_ref().expect("the label is an image");
+        assert_eq!((image.height, image.right), (Some(24.), true));
+        assert_eq!(image.url_for(&Theme::dark()), "https://b.dev/d.svg");
+        assert_eq!(
+            image.url_for(&Theme::for_id(theme::ThemeId::OrbitLight)),
+            "https://b.dev/f.svg"
+        );
+        // In a chat message, a tag someone writes about stays text.
+        let chat = parse_inline("why does <img src=\"a.png\"> fail");
+        assert!(chat.iter().all(|span| span.image.is_none()));
+    }
+
+    #[test]
+    fn an_image_with_text_beside_it_loses_none_of_it() {
+        assert!(image_line("![a](https://x.dev/a.png) caption").is_none());
+        assert!(image_line("<img src=\"https://x.dev/a.png\"> caption").is_none());
+        assert!(image_line("<img src=\"https://x.dev/a.png\">").is_some());
+    }
+
+    #[test]
+    fn one_side_of_an_image_sets_the_other() {
+        let natural = Some(gpui::size(px(40.), px(20.)));
+        let sized = |width, height| {
+            MarkdownImage {
+                width,
+                height,
+                ..MarkdownImage::default()
+            }
+            .display_size(natural)
+        };
+        assert_eq!(sized(None, Some(10.)), Some(gpui::size(px(20.), px(10.))));
+        assert_eq!(sized(Some(80.), None), Some(gpui::size(px(80.), px(40.))));
+        assert_eq!(sized(None, None), natural);
+        // Both are known before the picture loads, so its place is kept.
+        let known = MarkdownImage {
+            width: Some(30.),
+            height: Some(10.),
+            ..MarkdownImage::default()
+        };
+        assert_eq!(known.display_size(None), Some(gpui::size(px(30.), px(10.))));
+    }
+
+    #[test]
+    fn github_bodies_fold_details_and_nest_blocks() {
+        let text = "one\ntwo\n\n<details>\n<summary>### Notes</summary>\n\n> ## v1\n>\n> - fix\n\n<details open>\n<summary>More</summary>\n\n```\n</details>\n```\n\n</details>\n\n</details>\n\n1. step\n   ```sh\n   run\n   ```\n2. next";
+        let blocks = parse_blocks_with(text, LineBreaks::GitHub);
+        assert!(matches!(&blocks[0], Block::Paragraph(lines) if lines[0] == "one\ntwo"));
+        let Block::Details { summary, open, inner } = &blocks[1] else {
+            panic!("expected details");
+        };
+        assert_eq!((summary.as_str(), *open), ("### Notes", false));
+        let Block::Panel(None, quote) = &inner.blocks[0] else {
+            panic!("expected a quote with blocks in it");
+        };
+        assert!(matches!(&quote.blocks[0], Block::Heading(2, text) if text == "v1"));
+        assert!(matches!(&quote.blocks[1], Block::List(items) if items.len() == 1));
+        let Block::Details { open: true, inner: more, .. } = &inner.blocks[1] else {
+            panic!("expected the open one inside");
+        };
+        assert!(matches!(&more.blocks[0], Block::Code(None, code) if code[0] == "</details>"));
+        assert!(matches!(&blocks[2], Block::List(items) if items.len() == 1));
+        assert!(matches!(&blocks[3], Block::Code(Some(tag), code) if tag == "sh" && code[0] == "run"));
+        assert!(matches!(&blocks[4], Block::List(items) if items[0].number == 2));
+
+        // Ids are made from the index, so no two blocks may share one.
+        let mut seen: Vec<usize> = (0..blocks.len()).collect();
+        for nested in [inner, quote, more] {
+            seen.extend(nested.first..nested.first + nested.blocks.len());
+        }
+        let count = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), count, "{seen:?}");
+    }
+
+    /// Text written to nest deeply must not run the stack out.
+    #[test]
+    fn deep_nesting_stops_somewhere() {
+        fn levels(blocks: &[Block]) -> usize {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    Block::Details { inner, .. } | Block::Panel(_, inner) => {
+                        1 + levels(&inner.blocks)
+                    }
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        }
+        for text in [
+            format!("{} deep", ">".repeat(20_000)),
+            format!("{}deep", "<details>\n".repeat(20_000)),
+        ] {
+            let blocks = parse_blocks_with(&text, LineBreaks::GitHub);
+            assert_eq!(levels(&blocks), Nested::MAX_DEPTH);
+        }
+        let link = format!("{}deep{}", "[".repeat(5_000), "](https://x.dev)".repeat(5_000));
+        assert!(parse_inline(&link).iter().any(|span| span.text.contains("deep")));
+    }
+
+    #[test]
+    fn an_escaped_pipe_stays_in_its_cell() {
+        assert_eq!(split_table_row(r"| a \| b | c |"), ["a | b", "c"]);
+        assert_eq!(split_table_row(r"| a | b \|"), ["a", "b |"]);
     }
 
     #[test]
@@ -14558,9 +15881,9 @@ mod tests {
         assert!(
             matches!(&blocks[0], Block::Paragraph(lines) if lines == &["Screenshots or recordings".to_string()])
         );
-        assert!(matches!(&blocks[1], Block::Image { alt, url }
+        assert!(matches!(&blocks[1], Block::Image(MarkdownImage { alt, url, .. })
                 if alt == "shot" && url == "https://example.com/a b.png"));
-        assert!(matches!(&blocks[2], Block::Image { alt, url }
+        assert!(matches!(&blocks[2], Block::Image(MarkdownImage { alt, url, .. })
                 if alt == "html" && url == "https://example.com/c.png"));
     }
 
@@ -14573,7 +15896,7 @@ mod tests {
             "### What happened?\n\n{tag}\n\n### Steps\n\n1. Open\n"
         ));
         assert!(
-            matches!(&blocks[1], Block::Image { alt, url }
+            matches!(&blocks[1], Block::Image(MarkdownImage { alt, url, .. })
                 if alt == "Image"
                     && url.starts_with("https://private-user-images.githubusercontent.com/1/2-a.png?jwt=")),
             "expected an image block at index 1"
@@ -14601,7 +15924,7 @@ mod tests {
         };
         assert!(image_line(&lines[1]).is_some());
         assert_eq!(
-            image_line(&lines[1]).unwrap().1,
+            image_line(&lines[1]).unwrap().url,
             "https://private-user-images.githubusercontent.com/1/2-a.png?jwt=eyJ0eXAi.eyJpc3Mi.OiJnaXRodWI"
         );
     }
@@ -14863,6 +16186,19 @@ mod tests {
         assert!(spans.iter().all(|s| !s.autolink));
         let spans = parse_inline("`https://pi.dev`");
         assert!(spans.iter().all(|s| s.link.is_none()));
+    }
+
+    /// README badges: an image can't sit in a line of text, so it is its alt
+    /// text, linked to where the badge leads.
+    #[test]
+    fn an_image_in_a_line_reads_as_its_alt_text() {
+        let spans = parse_inline(
+            "[![CI](https://a.dev/ci.svg)](https://a.dev/runs) ![Logo](logo.png) ![](b.png) wow![x]",
+        );
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(text, "CI Logo b.png wow![x]");
+        let links: Vec<&str> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(links, vec!["https://a.dev/runs", "logo.png", "b.png"]);
     }
 
     #[test]
@@ -15173,6 +16509,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "a".into(),
                     ..Step::default()
@@ -15186,6 +16523,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "b".into(),
                     ..Step::default()
@@ -15199,6 +16537,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "c".into(),
                     ..Step::default()
@@ -15472,6 +16811,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "Alpha bravo charlie delta echo foxtrot golf hotel india juliet \
                            kilo lima mike november oscar papa quebec romeo sierra tango \
@@ -15488,6 +16828,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "Second paragraph in a follow-up turn.".into(),
                     ..Step::default()
@@ -15555,6 +16896,7 @@ mod tests {
             summary_usage: None,
             review_changes: None,
             image_opener: None,
+            review_threads: None,
             dock_opener: None,
             rewind: None,
             regenerate: None,
@@ -15608,6 +16950,7 @@ mod tests {
                 self.sections.clone(),
                 self.scroller.clone(),
                 self.image_opener.clone(),
+                None,
                 None,
                 None,
             )
@@ -16572,6 +17915,7 @@ mod tests {
         let message = |user: bool, text: &str| ChatMessage {
             user,
             summary: None,
+            shell: None,
             steps: vec![Step {
                 text: text.into(),
                 ..Step::default()
@@ -16693,6 +18037,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "first prompt".into(),
                     ..Step::default()
@@ -16706,6 +18051,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: Vec::new(),
                 images: Vec::new(),
                 elapsed: None,
@@ -16749,6 +18095,7 @@ mod tests {
             ChatMessage {
                 user: true,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "first prompt".into(),
                     ..Step::default()
@@ -16762,6 +18109,7 @@ mod tests {
             ChatMessage {
                 user: false,
                 summary: None,
+                shell: None,
                 steps: vec![Step {
                     text: "partial answer".into(),
                     ..Step::default()
@@ -16856,8 +18204,71 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
         }
+    }
+
+    /// A list tool's open card is the list alone, and a long one folds, so one
+    /// huge search cannot stretch its virtualized row.
+    #[gpui::test]
+    fn an_open_list_tool_is_a_bounded_list(cx: &mut gpui::TestAppContext) {
+        let mut tool = read_tool(serde_json::json!({ "pattern": "foo" }), "");
+        tool.name = "grep".into();
+        tool.path = None;
+        tool.id = None;
+        let mut height = |lines: usize| {
+            let mut tool = tool.clone();
+            let text = (1..=lines)
+                .map(|n| format!("src/a.rs:{n}: foo"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            tool.output = Some(serde_json::json!({ "content": [{ "type": "text", "text": text }] }));
+            let (view, cx) = cx.add_window_view(|_, _| ReadCardTestView { tool });
+            cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(600.), px(20000.)),
+                |_, _| view.clone().into_element(),
+            );
+            assert!(cx.debug_bounds("tool-section-label-0-0-0").is_none(), "no Arguments");
+            assert!(cx.debug_bounds("tool-section-label-0-0-1").is_none(), "no Output");
+            cx.debug_bounds("tool-list-0-0").expect("the list").size.height
+        };
+        let (few, many) = (height(3), height(5000));
+        assert!(few < px(150.), "{few:?}");
+        assert!(many > few && many < px(700.), "{many:?}");
+    }
+
+    /// The marks are drawn, so each state also has a name for a screen reader.
+    #[gpui::test]
+    fn a_checklist_says_each_items_state(cx: &mut gpui::TestAppContext) {
+        let mut tool = read_tool(
+            serde_json::json!({ "todos": [
+                { "content": "Look", "status": "completed" },
+                { "content": "Fix", "status": "in_progress" },
+                { "content": "Test", "status": "pending" },
+                { "content": "Ship", "status": "cancelled" },
+            ]}),
+            "",
+        );
+        tool.name = "todo_write".into();
+        tool.path = None;
+        tool.output = None;
+        let (_, cx) = cx.add_window_view(|_, _| ReadCardTestView { tool });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        let mut spoken: Vec<_> = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|node| node["aria"]["role"] == "Image")
+            .filter_map(|node| node["aria"]["label"].as_str())
+            .collect();
+        spoken.sort_unstable();
+        assert_eq!(spoken, ["Cancelled", "Done", "In progress", "Not started"]);
     }
 
     /// An open text read is bare code: no Arguments or Output label row, and
@@ -16936,6 +18347,7 @@ mod tests {
                     Rc::new(RefCell::new(HashMap::new())),
                     self.1.clone(),
                     MessageScrollerState::new(1),
+                    None,
                     None,
                     None,
                     None,
@@ -17156,6 +18568,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 ))
             }
         }
@@ -17262,6 +18675,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
             }
         }
@@ -17323,6 +18737,97 @@ mod tests {
         assert!(cx.debug_bounds("tool-header-0-1").unwrap().top() < next.top());
     }
 
+    /// Every tool call ends its row with its state and its caret, on one
+    /// column, however long the text before them is.
+    #[gpui::test]
+    fn every_tool_call_ends_with_its_state_and_caret(cx: &mut gpui::TestAppContext) {
+        struct Calls(Vec<ToolCall>);
+        impl gpui::Render for Calls {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let theme = theme::Theme::for_id(theme::ThemeId::Orbit);
+                let rows = self.0.iter().enumerate().map(|(ix, tool)| {
+                    let row = render_activity_card(
+                        tool,
+                        true,
+                        theme,
+                        None,
+                        (0, ix),
+                        false,
+                        Rc::default(),
+                        Rc::default(),
+                        Rc::default(),
+                        Rc::default(),
+                        Rc::default(),
+                        MessageScrollerState::new(1),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    // As in a turn: only a command stands in a card already.
+                    let frame = div().w_full();
+                    match tool_command(tool) {
+                        Some(_) => frame.inspector_card(&theme, theme.surface),
+                        None => frame,
+                    }
+                    .child(row)
+                });
+                div().w(px(600.)).flex().flex_col().children(rows.collect::<Vec<_>>())
+            }
+        }
+        let named = |name: &str, args: Value| {
+            let mut tool = bash_tool("", "");
+            (tool.name, tool.args, tool.output) = (name.into(), Some(args), None);
+            tool
+        };
+        let mut delegation = named("subagent", Value::Null);
+        delegation.details = Some(serde_json::json!({
+            "orbit": "subagent/1", "mode": "single",
+            "children": [{"agent": "scout", "status": "running", "phase": "thinking"}]
+        }));
+        let calls = vec![
+            bash_tool("ls", "a"),
+            bash_tool(&"cargo test --workspace ".repeat(20), "a"),
+            named("read", serde_json::json!({"path": "src/main.rs"})),
+            named("frobnicate", serde_json::json!({})),
+            named("review_reply", serde_json::json!({"path": "src/main.rs", "line": 4})),
+            delegation,
+        ];
+        let (view, cx) = cx.add_window_view(|_, _| Calls(calls));
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(600.), px(600.)),
+            |_, _| view.clone().into_element(),
+        );
+        let states = [
+            "tool-state-0-0",
+            "tool-state-0-1",
+            "tool-state-0-2",
+            "tool-state-0-3",
+            "tool-state-0-4",
+            "subagent-state-0-5-0",
+        ];
+        let right = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).right()
+        };
+        let state = right(cx, states[0]);
+        for selector in states {
+            assert_eq!(right(cx, selector), state, "{selector}");
+        }
+        let carets = [
+            "tool-caret-0-0",
+            "tool-caret-0-1",
+            "tool-caret-0-2",
+            "tool-caret-0-3",
+            "subagent-caret-0-5-0",
+        ];
+        for selector in carets {
+            let caret = right(cx, selector);
+            assert_eq!(caret, right(cx, carets[0]), "{selector}");
+            assert!(caret > state && caret > px(580.), "{selector} at {caret:?}");
+        }
+    }
+
     /// Unrecognized commands retain the actual command preview.
     #[gpui::test]
     fn a_folded_command_card_previews_its_command(cx: &mut gpui::TestAppContext) {
@@ -17342,6 +18847,7 @@ mod tests {
                     Rc::new(RefCell::new(HashMap::new())),
                     Rc::new(RefCell::new(HashSet::new())),
                     MessageScrollerState::new(1),
+                    None,
                     None,
                     None,
                     None,
@@ -17819,6 +19325,7 @@ mod tests {
         let messages: Rc<RefCell<Vec<ChatMessage>>> = Rc::new(RefCell::new(vec![ChatMessage {
             user: true,
             summary: None,
+            shell: None,
             steps: vec![Step {
                 text: "check the install process\n\n@/Users/someone/Downloads/APP-Install.md"
                     .into(),
@@ -18083,6 +19590,7 @@ mod tests {
         let messages: Rc<RefCell<Vec<ChatMessage>>> = Rc::new(RefCell::new(vec![ChatMessage {
             user: true,
             summary: None,
+            shell: None,
             steps: vec![Step {
                 text: "run the tests".into(),
                 ..Step::default()
@@ -18128,6 +19636,7 @@ mod tests {
                 summary: summary.to_string(),
                 tokens_before: tokens,
             }),
+            shell: None,
             steps: vec![Step::default()],
             images: Vec::new(),
             elapsed: None,
@@ -18195,7 +19704,7 @@ mod tests {
                 live: false,
             })
         });
-        for width in [1400., 900., 1800.] {
+        for width in [1400., 900., 1060., 1800.] {
             cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
                     view.main_width = px(width);
@@ -18217,7 +19726,7 @@ mod tests {
                     .bounds
             };
             let paragraph = bounds(&prose);
-            assert_eq!(paragraph.size.width, px(CONTENT_MAX_WIDTH.min(width - 40.)));
+            assert_eq!(paragraph.size.width, conversation_width(px(width)));
             // Both two-column prose tables and four-column short tables fit.
             // Width depends on content, not merely the number of columns.
             for (first, last) in [("Repeated group", "New component"), ("One", "Four")] {
@@ -18235,13 +19744,14 @@ mod tests {
                 bounds("Reservations").right() - bounds("Skill").left(),
                 px(1022f32.min(width - 40.) - 26.)
             );
-            if width > CONTENT_MAX_WIDTH + 40. {
+            if (1000. ..1100.).contains(&width) {
                 assert!(bounds("Skill").left() < paragraph.left());
                 assert!(bounds("Reservations").right() > paragraph.right());
                 let table_left = bounds("Skill").left() - px(13.);
                 let table_right = bounds("Reservations").right() + px(13.);
-                assert_eq!(table_right - table_left, px(1022.));
-                assert_eq!(table_left, (px(width) - px(1022.)) / 2.);
+                let table_w = px(1022f32.min(width - 40.));
+                assert_eq!(table_right - table_left, table_w);
+                assert_eq!(table_left, (px(width) - table_w) / 2.);
             }
         }
     }
@@ -18280,7 +19790,7 @@ mod tests {
             })
         });
 
-        for width in [1400., 800., 1400.] {
+        for width in [1060., 800., 1400.] {
             cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
                     view.main_width = px(width);
@@ -18317,11 +19827,11 @@ mod tests {
                 .find(|block| block.text.as_ref() == "Reservations")
                 .unwrap()
                 .bounds;
-            assert_eq!(before.size.width, px(CONTENT_MAX_WIDTH.min(width - 40.)));
+            assert_eq!(before.size.width, conversation_width(px(width)));
             assert_eq!(before.left(), after.left());
             assert_eq!(before.size.width, after.size.width);
             assert!(after.top() > last.bottom());
-            if width > CONTENT_MAX_WIDTH + 40. {
+            if (1000. ..1100.).contains(&width) {
                 assert!(
                     first.left() < before.left(),
                     "table extends into the left margin"
@@ -18399,7 +19909,7 @@ mod tests {
                 gpui::size(px(width), px(1600.)),
                 |_, _| view.clone().into_element(),
             );
-            let column_width = px(CONTENT_MAX_WIDTH.min(width - 40.));
+            let column_width = conversation_width(px(width));
             let column_left = (px(width) - column_width) / 2.;
             for selector in ["activity-group-0-0", "activity-group-0-1"] {
                 let bounds = cx
@@ -18546,7 +20056,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(
                         paragraph.bounds.size.width,
-                        px(CONTENT_MAX_WIDTH.min(width - 40.))
+                        conversation_width(px(width))
                     );
                 }
                 assert_eq!(scroller.item_count(), 1);
@@ -19073,6 +20583,85 @@ mod tests {
         assert_eq!(&*calls.borrow(), &[(path.to_string(), FileAction::CopyPath)]);
     }
 
+    /// A plain click on a project file's name opens it in the app. Text that
+    /// only looks like a path, and a file that is not there, stay plain text.
+    #[gpui::test]
+    fn clicking_a_project_file_views_it(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let fixture = toolbar_fixture(cx);
+        fixture.messages.borrow_mut()[0].steps[0].text =
+            "See `usage/view.rs`, `self.body`, `src/gone.rs` and [notes](docs/notes.md#top)."
+                .to_string();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let record = calls.clone();
+        {
+            let mut state = fixture.state.borrow_mut();
+            state.files = Some(Rc::new(move |path, action, _, _| {
+                record.borrow_mut().push((path, action));
+            }));
+            state.project_files = Some(crate::mentions::ProjectFiles {
+                root: "/work/orbit".into(),
+                index: std::sync::Arc::new(crate::mentions::MentionIndex::from_paths(vec![
+                    "src/usage/view.rs".to_string(),
+                    "docs/notes.md".to_string(),
+                ])),
+            });
+        }
+        toolbar_paint(cx, &fixture.view);
+        for word in ["usage/view.rs", "self.body", "src/gone.rs", "notes"] {
+            let position = {
+                let state = fixture.state.borrow();
+                let block = state
+                    .blocks
+                    .iter()
+                    .find(|block| block.text.contains("self.body"))
+                    .expect("painted reply");
+                let index = block.text.find(word).unwrap() + 2;
+                let caret = block.layout.position_for_index(index).unwrap();
+                point(caret.x, caret.y + block.layout.line_height() * 0.5)
+            };
+            toolbar_drag(cx, &fixture, position, position);
+            toolbar_paint(cx, &fixture.view);
+        }
+        assert_eq!(
+            &*calls.borrow(),
+            &[
+                ("src/usage/view.rs".to_string(), FileAction::View),
+                ("docs/notes.md".to_string(), FileAction::View),
+            ]
+        );
+    }
+
+    /// A name Orbit opens itself is not underlined; a web link is.
+    #[test]
+    fn only_web_links_are_underlined() {
+        let mut state = TextSelection::new();
+        state.files = Some(Rc::new(|_, _, _, _| {}));
+        state.project_files = Some(crate::mentions::ProjectFiles {
+            root: "/work/orbit".into(),
+            index: std::sync::Arc::new(crate::mentions::MentionIndex::from_paths(vec![
+                "docs/notes.md".to_string(),
+            ])),
+        });
+        let theme = Theme::dark();
+        let spans = parse_inline(
+            "`docs/notes.md` [notes](docs/notes.md) [gone](docs/gone.md) [pi](https://pi.dev)",
+        );
+        let (body, mut runs, mut links, _) =
+            inline_runs(&spans, FontWeight::NORMAL, theme.text_primary, theme);
+        link_project_files(&spans, &mut runs, &mut links, &state);
+        let mut start = 0;
+        let mut underlined = Vec::new();
+        for run in &runs {
+            if run.underline.is_some() {
+                underlined.push(&body[start..start + run.len]);
+            }
+            start += run.len;
+        }
+        assert_eq!(underlined, ["gone", "pi"]);
+        assert_eq!(links.len(), 4, "all of them still open");
+    }
+
     /// A plain click selects nothing, so it shows no toolbar.
     #[gpui::test]
     fn a_plain_click_opens_no_toolbar(cx: &mut gpui::TestAppContext) {
@@ -19501,6 +21090,77 @@ mod tests {
         assert_eq!(image.size.height, px(60.));
     }
 
+    /// What follows a small image sits right under it. The box once took the
+    /// column's width for its height, which left a screenful of nothing under
+    /// a 20px review badge.
+    #[gpui::test]
+    fn a_small_image_leaves_no_blank_space_under_it(cx: &mut gpui::TestAppContext) {
+        let cx = paint_markdown_doc(
+            cx,
+            Arc::new(PngHttpClient {
+                requested: Arc::default(),
+            }),
+            "![badge](https://example.com/small-in-wide-column.png)",
+            900.,
+        );
+        let page = cx.debug_bounds("image-doc").expect("the document paints");
+        assert_eq!(page.size.height, px(100.), "as tall as its 200x100 image");
+    }
+
+    /// Review badges sit in the line they label, and a `<details>` starts
+    /// closed and opens on a click.
+    #[gpui::test]
+    fn a_github_comment_keeps_badges_inline_and_folds_details(cx: &mut gpui::TestAppContext) {
+        struct CommentView(ExpandedBlocks);
+        impl gpui::Render for CommentView {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div().id("comment").w(px(700.)).child(render_github_document(
+                    "- <img alt=\"P1\" src=\"https://example.com/p1-badge.png\" height=\"20\"> **Race can redirect writes** [open](https://x.dev)\n\n<details>\n<summary>Summary</summary>\n\nHidden until asked for.\n\n</details>",
+                    0,
+                    0,
+                    &self.0,
+                    theme::Theme::for_id(theme::ThemeId::Orbit),
+                ))
+            }
+        }
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| {
+            cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
+            cx.set_http_client(Arc::new(PngHttpClient {
+                requested: Arc::default(),
+            }));
+        });
+        let folds = ExpandedBlocks::default();
+        let view = cx.update(|_, cx| cx.new(|_| CommentView(folds.clone())));
+        let paint = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..4 {
+                let view = view.clone();
+                cx.draw(
+                    point(px(0.), px(0.)),
+                    gpui::size(px(800.), px(600.)),
+                    move |_, _| view.clone().into_element(),
+                );
+                cx.run_until_parked();
+            }
+        };
+        paint(cx);
+        let badge = cx
+            .debug_bounds("inline-image-md-0-1")
+            .expect("the badge paints in the line");
+        assert_eq!(badge.size, gpui::size(px(40.), px(20.)), "2:1, 20px tall");
+        let summary = cx.debug_bounds("details-0-1").expect("the summary paints");
+        assert!(
+            summary.top() < px(50.),
+            "the finding takes one line, not a line per piece: {summary:?}"
+        );
+        assert!(cx.debug_bounds("details-body-0-1").is_none(), "it starts closed");
+
+        folds.borrow_mut().insert((0, 0, 1));
+        paint(cx);
+        let body = cx.debug_bounds("details-body-0-1").expect("it opened");
+        assert!(body.top() >= summary.bottom());
+    }
+
     /// A quoted GitHub screenshot loads from its durable asset URL, not the
     /// expired signed one.
     #[gpui::test]
@@ -19647,6 +21307,7 @@ mod tests {
                 Rc::new(RefCell::new(vec![ChatMessage {
                     user: false,
                     summary: None,
+                    shell: None,
                     steps: vec![Step {
                         text: String::new(),
                         tools: vec![ToolCall {
@@ -19727,5 +21388,328 @@ mod tests {
             group_open(cx, AgentCallDisplay::Collapsed, false, true, true),
             "an explicitly opened group stays open under always collapsed"
         );
+    }
+
+    /// A sent review reads back from the prompt text alone: a card per comment
+    /// and reply, and only the typed words in the bubble.
+    #[gpui::test]
+    fn a_sent_review_message_draws_comment_cards_and_the_typed_text(cx: &mut gpui::TestAppContext) {
+        use crate::review_comments::{format, Anchor, Block as Review, Side};
+
+        struct SentView {
+            messages: Rc<RefCell<Vec<ChatMessage>>>,
+            state: TextSelectionState,
+            scroller: MessageScrollerState,
+            opened: Rc<RefCell<Vec<String>>>,
+        }
+        impl gpui::Render for SentView {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let mut view = test_view(
+                    self.state.clone(),
+                    self.messages.clone(),
+                    self.scroller.clone(),
+                );
+                view.review_threads = Some(review_links(&self.opened));
+                render_transcript(view, cx)
+            }
+        }
+
+        let comment = |thread: &str, start: u32, end: u32, body: &str| Review::Comment {
+            thread: thread.to_string(),
+            anchor: Anchor {
+                path: "src/move.rs".to_string(),
+                side: Side::New,
+                start,
+                end,
+                // An empty line still takes its row.
+                quote: (start..=end)
+                    .map(|line| match line % 10 {
+                        2 => String::new(),
+                        _ => format!("{line} {}", "a long line ".repeat(40)),
+                    })
+                    .collect(),
+            },
+            body: body.to_string(),
+        };
+        let message = format::fold(
+            "> a passage\n\nFix these.",
+            &[
+                comment("r7k2mq4", 1, 4, "This races.\n\nIt needs the lock."),
+                comment("r7k2mq5", 10, 59, "All of this."),
+                Review::Reply {
+                    thread: "r3f9aa1".to_string(),
+                    body: "Still flickers.".to_string(),
+                },
+            ],
+        );
+        cx.update(|cx| cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit)));
+        let messages = vec![ChatMessage::from_value(
+            &serde_json::json!({"role": "user", "content": message}),
+        )
+        .expect("a user message")];
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| SentView {
+            messages: Rc::new(RefCell::new(messages)),
+            state: Rc::new(RefCell::new(TextSelection::new())),
+            scroller: MessageScrollerState::new(1),
+            opened: opened.clone(),
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(1200.)));
+        cx.simulate_accessibility_activation();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let top = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is drawn"))
+                .origin
+                .y
+        };
+        let order = [
+            "user-review-0-0",
+            "user-review-0-1",
+            "user-review-0-2",
+            "user-quote-0-0",
+            "user-bubble-0",
+        ]
+        .map(|selector| top(selector, cx));
+        assert!(order.is_sorted(), "comments, quote, typed text: {order:?}");
+        assert!(cx.debug_bounds("user-review-0-3").is_none());
+
+        // Fifty lines of code take the room of four; a reply has none.
+        let four = cx.debug_bounds("user-review-code-0-0").expect("code");
+        let fifty = cx.debug_bounds("user-review-code-0-1").expect("code");
+        assert_eq!(four.size.height, fifty.size.height);
+        let row = four.size.height / 4.;
+        assert!(row > px(10.) && row < px(30.), "no line wraps: {four:?}");
+        let card = cx.debug_bounds("user-review-0-0").expect("card");
+        assert!(four.right() <= card.right(), "{four:?} stays inside {card:?}");
+        assert!(cx.debug_bounds("user-review-code-0-2").is_none());
+
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        for text in [
+            "src/move.rs",
+            ":1–4",
+            ":10–59",
+            "It needs the lock.",
+            "Still flickers.",
+            "Fix these.",
+        ] {
+            assert!(tree.contains(text), "{text:?} is on screen");
+        }
+        for marker in ["[review", "Review comments. Answer"] {
+            assert!(!tree.contains(marker), "{marker:?} is not");
+        }
+
+        // A card leads to its thread, if the session still has it.
+        for card in ["user-review-0-0", "user-review-0-1", "user-review-0-2"] {
+            let card = cx.debug_bounds(card).expect("card");
+            cx.simulate_click(card.center(), gpui::Modifiers::default());
+        }
+        assert_eq!(*opened.borrow(), ["r7k2mq4"]);
+    }
+
+    fn review_links(opened: &Rc<RefCell<Vec<String>>>) -> ReviewThreadLinks {
+        let anchor = crate::review_comments::Anchor {
+            path: "src/move.rs".into(),
+            side: crate::review_comments::Side::New,
+            start: 42,
+            end: 42,
+            quote: Vec::new(),
+        };
+        let opened = opened.clone();
+        ReviewThreadLinks {
+            places: Rc::new(HashMap::from([("r7k2mq4".to_string(), anchor)])),
+            open: Rc::new(move |thread, _, _| opened.borrow_mut().push(thread)),
+        }
+    }
+
+    /// Tool calls, each `(name, args, details, state)`, drawn one under another.
+    struct ReviewRowsView {
+        tools: Vec<ToolCall>,
+        links: Option<ReviewThreadLinks>,
+        open: ExpandedTools,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum CallState {
+        Running,
+        Done,
+        Failed,
+    }
+
+    fn review_call(name: &str, args: Value, details: Value, state: CallState) -> ToolCall {
+        ToolCall {
+            name: name.into(),
+            summary: args.to_string(),
+            path: args["path"].as_str().map(str::to_string),
+            added: 0,
+            removed: 0,
+            id: None,
+            args: Some(args),
+            output: (state != CallState::Running)
+                .then(|| Value::String("No review thread \"r000000\".".into())),
+            failed: state == CallState::Failed,
+            facts: ToolFacts::default(),
+            details: Some(details).filter(|details| !details.is_null()),
+        }
+    }
+
+    impl gpui::Render for ReviewRowsView {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let last = self.tools.len() - 1;
+            let rows = self.tools.iter().enumerate().map(|(ix, tool)| {
+                render_activity_card(
+                    tool,
+                    ix == last,
+                    theme::Theme::for_id(theme::ThemeId::Orbit),
+                    None,
+                    (0, ix),
+                    self.open.borrow().contains(&(0, ix)),
+                    self.open.clone(),
+                    Rc::default(),
+                    Rc::default(),
+                    Rc::default(),
+                    Rc::default(),
+                    MessageScrollerState::new(1),
+                    None,
+                    self.links.as_ref(),
+                    None,
+                    None,
+                )
+            });
+            div().w(px(500.)).flex().flex_col().children(rows.collect::<Vec<_>>())
+        }
+    }
+
+    fn review_rows_window(
+        tools: Vec<ToolCall>,
+        links: Option<ReviewThreadLinks>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (String, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
+            crate::bind_keys(cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ReviewRowsView {
+            tools,
+            links,
+            open: Rc::default(),
+        });
+        cx.simulate_resize(gpui::size(px(600.), px(900.)));
+        cx.simulate_accessibility_activation();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json()).unwrap();
+        (tree, cx)
+    }
+
+    #[gpui::test]
+    fn review_tool_calls_draw_one_short_row(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use CallState::{Done, Running};
+        let known = || json!({"thread": "r7k2mq4", "body": "Fixed."});
+        let comment = json!({"path": "src/room.rs", "line": 10, "endLine": 14, "body": "Hm."});
+        let stored = json!({
+            "v": 1, "review": "comment", "thread": "r3f9aa1", "path": "src/room.rs",
+            "side": "new", "start": 10, "end": 14, "quote": ["x"], "body": "Hm."
+        });
+        let reopen = json!({"thread": "r7k2mq4", "resolved": false});
+        let cases = [
+            ("review_reply", known(), Value::Null, Done, "Replied on src/move.rs:42"),
+            ("review_reply", known(), Value::Null, Running, "Replying on src/move.rs:42"),
+            ("review_reply", json!({"thread": "r000000"}), Value::Null, Done, "Replied on r000000"),
+            ("review_reply", json!({}), Value::Null, Running, "Replying on …"),
+            ("review_comment", comment.clone(), stored, Done, "Commented on src/room.rs:10–14"),
+            ("review_comment", comment, Value::Null, Running, "Commenting on src/room.rs:10–14"),
+            ("review_resolve", known(), Value::Null, Done, "Resolved src/move.rs:42"),
+            ("review_resolve", reopen.clone(), Value::Null, Done, "Reopened src/move.rs:42"),
+            ("review_resolve", reopen, Value::Null, Running, "Reopening src/move.rs:42"),
+            ("review_comments", json!({}), json!({}), Done, "Read the review comments"),
+            ("review_comments", json!({}), Value::Null, Running, "Reading the review comments"),
+        ];
+        let links = review_links(&Rc::default());
+        let labels: Vec<String> = cases
+            .iter()
+            .map(|(name, args, details, state, _)| {
+                let tool = review_call(name, args.clone(), details.clone(), *state);
+                review_rows::spoken(&tool, *state == Running, Some(&links)).expect("a row")
+            })
+            .collect();
+        assert_eq!(labels, cases.clone().map(|case| case.4));
+
+        let tools = cases.map(|(name, args, details, state, _)| review_call(name, args, details, state));
+        let (tree, cx) = review_rows_window(tools.into(), Some(links), cx);
+        for text in ["src/room.rs", ":10–14", "Replied on "] {
+            assert!(tree.contains(text), "{text}");
+        }
+        assert!(!tree.contains("\\\"thread\\\""), "no arguments");
+        let first = cx.debug_bounds("review-row-0-0").expect("the row");
+        let last = cx.debug_bounds("review-row-0-10").expect("the last row");
+        assert_eq!(first.size.height, last.size.height);
+        assert!(first.size.height < px(40.));
+        assert!(cx.debug_bounds("tool-card-0-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_failed_review_call_shows_its_error(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let args = json!({"path": "src/room.rs", "line": 900, "body": "Hm."});
+        let tools = vec![
+            review_call("review_reply", json!({"thread": "r000000"}), Value::Null, CallState::Failed),
+            review_call("review_comment", args, Value::Null, CallState::Failed),
+        ];
+        let (tree, cx) = review_rows_window(tools, None, cx);
+        for text in ["No review thread", "Couldn't reply", "Couldn't comment", "src/room.rs:900"] {
+            assert!(tree.contains(text), "{text}");
+        }
+        assert!(!tree.contains("Replied"));
+        assert!(cx.debug_bounds("review-row-0-0").is_none());
+    }
+
+    #[gpui::test]
+    fn clicking_a_row_opens_its_thread(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let tools = ["r7k2mq4", "r000000"]
+            .map(|id| review_call("review_reply", json!({"thread": id}), Value::Null, CallState::Done));
+        let (tree, cx) = review_rows_window(tools.into(), Some(review_links(&opened)), cx);
+        assert_eq!(tree.matches("Show in Review").count(), 1, "the other thread is gone");
+        for row in ["review-row-0-0", "review-row-0-1"] {
+            let row = cx.debug_bounds(row).expect("the row");
+            cx.simulate_click(row.center(), gpui::Modifiers::default());
+        }
+        assert_eq!(*opened.borrow(), ["r7k2mq4"]);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(opened.borrow().len(), 2, "the keyboard reaches it");
+    }
+
+    /// Only the turn's newest call can be running. One without a result that is
+    /// not says what it was for, not that it is going on.
+    #[gpui::test]
+    fn an_unfinished_review_call_does_not_go_on(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let args = || json!({"thread": "r7k2mq4", "body": "Fixed."});
+        let calls = [
+            ("review_reply", args()),
+            ("review_resolve", args()),
+            ("review_comment", json!({"path": "src/room.rs", "line": 7, "body": "Hm."})),
+            ("review_comments", json!({})),
+            ("review_reply", args()),
+        ];
+        let tools = calls.map(|(name, args)| review_call(name, args, Value::Null, CallState::Running));
+        let links = review_links(&Rc::default());
+        let (tree, _) = review_rows_window(tools.into(), Some(links), cx);
+        assert_eq!(tree.matches("Replying on src/move.rs:42").count(), 1, "the newest");
+        for text in ["Resolving", "Commenting", "Reading"] {
+            assert!(!tree.contains(text), "{text}");
+        }
+        for text in ["Reply ", "Resolve ", "Comment ", "Review comments"] {
+            assert!(tree.contains(text), "{text}");
+        }
     }
 }

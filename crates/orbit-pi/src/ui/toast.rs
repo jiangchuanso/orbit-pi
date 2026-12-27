@@ -24,15 +24,16 @@ use crate::theme::{self as theme_mod, tokens::toast as toast_tokens, tokens::Ico
 use crate::toast::ToastKind;
 use crate::ui::button::{icon_button_frame, IconButton};
 use crate::ui::icon::icon;
+use crate::ui::style::control::TipExt;
 
 /// A kind's glyph and tint. Status reinforces the title; it is never the only
 /// signal. Info and success stay in secondary ink so the stack reads calm, and
 /// only the kinds that need attention take a status hue.
 pub(crate) fn kind_glyph(kind: ToastKind, theme: &Theme) -> (&'static str, gpui::Hsla) {
     match kind {
-        ToastKind::Info => ("icons/info.svg", theme.text_secondary),
+        ToastKind::Info => ("icons/info.svg", theme.text_muted),
         ToastKind::Success => ("icons/circle-check.svg", theme.success),
-        ToastKind::Warning => ("icons/alert-circle.svg", theme.warning),
+        ToastKind::Warning => ("icons/alert-triangle.svg", theme.warning),
         ToastKind::Error => ("icons/circle-x.svg", theme.error),
     }
 }
@@ -116,6 +117,7 @@ impl ToastCard {
         let (glyph, tint) = self.glyph.unwrap_or_else(|| kind_glyph(self.kind, theme));
         let close_button = IconButton::new(close_id, "icons/x.svg")
             .size(toast_tokens::CLOSE_BUTTON)
+            .tip(tr!("common.close"))
             .faded(theme, move |button| {
                 button.on_mouse_up(MouseButton::Left, on_close)
             });
@@ -206,6 +208,7 @@ impl ToastCard {
             theme,
             toast_tokens::CLOSE_BUTTON,
         )
+        .tip(tr!("common.close"))
         .lift(theme, Lift::state(theme))
         .pressed()
         .child(icon(
@@ -323,7 +326,7 @@ mod tests {
     fn only_kinds_that_need_attention_take_a_status_hue() {
         for id in ThemeId::ALL {
             let theme = Theme::for_id(id);
-            assert_eq!(kind_glyph(ToastKind::Info, &theme).1, theme.text_secondary);
+            assert_eq!(kind_glyph(ToastKind::Info, &theme).1, theme.text_muted);
             assert_eq!(kind_glyph(ToastKind::Success, &theme).1, theme.success);
             assert_eq!(kind_glyph(ToastKind::Warning, &theme).1, theme.warning);
             assert_eq!(kind_glyph(ToastKind::Error, &theme).1, theme.error);

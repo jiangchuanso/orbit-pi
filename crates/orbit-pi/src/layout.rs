@@ -22,6 +22,7 @@
 //! of a workspace.
 
 use std::path::PathBuf;
+#[cfg(not(test))]
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -150,6 +151,8 @@ pub struct Layout {
     pub sidebar_width: Option<f32>,
     pub sidepane_width: Option<f32>,
     pub explorer_width: Option<f32>,
+    /// Width of the session-details dock. Presets leave it alone.
+    pub details_width: Option<f32>,
     pub terminal_height: Option<f32>,
     /// Width of the GitHub list pane inside the Issues/Pulls split view.
     pub github_list_width: Option<f32>,
@@ -172,6 +175,7 @@ impl Layout {
             sidebar_width: field(value, "sidebar_width"),
             sidepane_width: field(value, "sidepane_width"),
             explorer_width: field(value, "explorer_width"),
+            details_width: field(value, "details_width"),
             terminal_height: field(value, "terminal_height"),
             github_list_width: field(value, "github_list_width"),
             sidebar_visible: flag(value, "sidebar_visible"),
@@ -188,6 +192,7 @@ impl Layout {
             "sidebar_width": self.sidebar_width,
             "sidepane_width": self.sidepane_width,
             "explorer_width": self.explorer_width,
+            "details_width": self.details_width,
             "terminal_height": self.terminal_height,
             "github_list_width": self.github_list_width,
             "sidebar_visible": self.sidebar_visible,
@@ -407,21 +412,45 @@ struct Store {
     changed_at: Option<Instant>,
 }
 
+impl Store {
+    fn holding(arrangement: Arrangement) -> Self {
+        Self {
+            arrangement,
+            changed_at: None,
+        }
+    }
+}
+
+#[cfg(not(test))]
 static STORE: RwLock<Option<Store>> = RwLock::new(None);
 
+#[cfg(not(test))]
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     let mut guard = STORE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(guard.get_or_insert_with(|| Store {
-        arrangement: Arrangement::from_value(
+    f(guard.get_or_insert_with(|| {
+        Store::holding(Arrangement::from_value(
             &std::fs::read_to_string(persist_path())
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .unwrap_or(Value::Null),
-        ),
-        changed_at: None,
+        ))
     }))
+}
+
+// Each test runs on its own thread, so each starts from an empty arrangement:
+// a dock one test opens is never the shape the next one launches in, and the
+// developer's own layout file is neither read nor written.
+#[cfg(test)]
+thread_local! {
+    static STORE: std::cell::RefCell<Store> =
+        std::cell::RefCell::new(Store::holding(Arrangement::default()));
+}
+
+#[cfg(test)]
+fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    STORE.with(|store| f(&mut store.borrow_mut()))
 }
 
 /// The stored size for each panel, if the user has ever set one.
@@ -433,6 +462,9 @@ pub fn sidepane_width() -> Option<f32> {
 }
 pub fn explorer_width() -> Option<f32> {
     with_store(|store| store.arrangement.layout.explorer_width)
+}
+pub fn details_width() -> Option<f32> {
+    with_store(|store| store.arrangement.layout.details_width)
 }
 pub fn terminal_height() -> Option<f32> {
     with_store(|store| store.arrangement.layout.terminal_height)
@@ -467,6 +499,9 @@ pub fn set_sidepane_width(px: f32) {
 }
 pub fn set_explorer_width(px: f32) {
     record(|layout| layout.explorer_width = Some(px));
+}
+pub fn set_details_width(px: f32) {
+    record(|layout| layout.details_width = Some(px));
 }
 pub fn set_terminal_height(px: f32) {
     record(|layout| layout.terminal_height = Some(px));
@@ -595,6 +630,9 @@ pub fn active_preset() -> Option<LayoutPreset> {
 
 impl Layout {
     fn persist(&self, arrangement: &Arrangement) {
+        if cfg!(test) {
+            return;
+        }
         let path = persist_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -696,6 +734,11 @@ mod tests {
                 crate::explorer::PANEL_MAX_W,
             ),
             (
+                "session details",
+                crate::app::SESSION_DETAILS_MIN_W,
+                crate::app::SESSION_DETAILS_MAX_W,
+            ),
+            (
                 "terminal",
                 crate::terminal::PANEL_MIN_H,
                 crate::terminal::PANEL_MAX_H,
@@ -723,6 +766,7 @@ mod tests {
             sidebar_width: Some(248.),
             sidepane_width: Some(460.),
             explorer_width: Some(300.),
+            details_width: Some(420.),
             terminal_height: Some(260.),
             github_list_width: Some(360.),
             sidebar_visible: Some(true),

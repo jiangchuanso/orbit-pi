@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.34] - 2026-12-26
+
+### Added
+
+- **Sandbox for the agent's commands (macOS).** Turn it on in Settings → Permissions, and commands the agent runs can change only the project and temporary files. When one connects to a new site, such as `registry.npmjs.org` during `npm install`, Orbit asks: allow it once, for this chat, always, or deny. The same goes for a folder outside the project, such as Cargo's downloads. Go programs, `gh` among them, can't check certificates in the sandbox, so the agent asks to run them outside it. What you always allow is listed there and can be removed. This Mac and your local network can't be allowed. Local git commits still work, in submodules and linked worktrees too. Everyday git (`push`, `pull`, `fetch`, `commit`) runs without a question when its remote is one you set up; forced and deleting pushes still ask. When another command has to leave the sandbox, such as `git init`, the agent asks you with a reason, also in Full access; so do edits outside the project. MCP servers, other extensions' tools and commands you type with `!` are not covered, and commands can still read your files. It is off by default.
+- The agent can ask you to choose without any setup: its questions open as options above the composer, in every session and mode, including Plan and remote machines. Before, this needed a separately installed pi extension; if you have one, it stays in charge.
+- Change Orbit's keyboard shortcuts in Settings → Shortcuts. Every command is listed: press **+** and the keys to add one, **×** to remove one, or **Reset** to go back to the default. If another command has the key, Orbit asks before moving it. Search by name, or by pressing keys to see what they do. Changes apply at once and are kept in `~/.orbit-pi/keybindings.json`.
+- Session details shows the branch's pull request at the top of Changes: its title, number, size and how many checks are done. Point at it for its review and merge state; conflicts and requested changes get a line of their own. Click it to open it on the Git page, or use **…** to open it on GitHub, copy its link or refresh it. A pushed branch without one offers **Create PR**.
+- **Auto-fix pull requests.** After you push a branch with an open pull request, Orbit offers to look after it. Turned on, a failed check, a review comment or a merge conflict goes to the chat's agent, which fixes it and pushes, also while you are in another chat. The switch and what it is doing are in session details, under the pull request. It pauses after three fixes in a row that don't solve everything, or when you stop one, and never merges, force-pushes or answers comments. Your access mode still applies. Only comments by people who can push to the repository count; Settings → Privacy → GitHub adds review bots, or turns the offer off. Needs a signed-in `gh`; not available for remote machines or GitLab.
+- **Notifications on Windows and Linux.** When Orbit is in the background and a run finishes, fails or needs your answer, you now get a system banner and the alert sound there too, as on macOS. Click the banner to open that chat. Settings → General says when a Linux desktop cannot show banners or play the sound, and links to the notification settings on Windows (#152).
+- Session details shows the access mode the session runs under.
+- Session details has an **Instructions** row naming the `AGENTS.md` or `CLAUDE.md` the agent reads for the folder. Point at it to see every file that applies; click it to open the nearest one.
+- Session details lists your enabled MCP servers and how each one stands, those that failed or need a sign-in first. Click a server to open it in Settings.
+- On macOS, text fields take the Ctrl keys of native Mac fields and shells: **⌃A** / **⌃E** go to the start or end of the line, **⌃B** / **⌃F** move one character, and **⌃P** / **⌃N** do what ↑ / ↓ do, including earlier prompts and picker lists. On Windows and Linux, **Ctrl+E** goes to the end of the line; the others are already Orbit shortcuts there and are unchanged (#266).
+
+### Changed
+
+- The loading icon and the arrow sit at the right edge of every tool call, in one column. On commands they used to follow the text, so they moved with its length; on subagent rows the loading icon came first.
+- On Windows, if Orbit is already pinned to your taskbar, unpin it and pin it again after this update. The old pin cannot recognize the running app any more, so Orbit would show as two taskbar buttons (#152).
+- The Git page's top bar has a **Sync** button (fetch, pull, then push) beside Fetch, Pull and Push, and all four have icons. Narrow windows show the icons alone. The **…** menu lists the same four, so they are also there on the GitHub tabs.
+- Text in session details is one size throughout, the same as chat messages (14px, up from 12px). The pull request and changes now sit above the model and usage figures.
+- Drag the edge of session details to resize it; Orbit remembers the width. Its default width follows the interface font size, and a value too long for its row moves to the line below instead of being cut off.
+- Session details has roomier rows and lighter dividers, shows the folder's location beside its name, and groups the digits of large change counts.
+
+### Fixed
+
+- Pull requests, issues, comments and reviews on the Git page now read as they do on GitHub. Badges sit in their line at their own size, `<details>` sections fold, and quotes, numbered lists, tables and diagrams inside them are drawn. Hidden `<!-- … -->` notes no longer show, and images no longer leave a large blank area under them.
+- Text after a **bold** or *italic* passage is no longer bold or italic too, in chat as well.
+- When a question lets you pick several options, the ones you ticked are now sent along with an answer you type. Typing used to drop them.
+- The `+N −N` in the top bar and **Changes** in session details count what is uncommitted now. They used to add up every edit the agent made in the session, so they stayed after you had committed. In session details, **Review** and **Commit** show only for uncommitted changes, **Push** or **Publish branch** for commits you have not pushed, and neither once your pull request has everything.
+- **Open in Default App** in the Explorer's right-click menu no longer closes Orbit on Windows. Links and folders opened from Settings, Skills, Subagents, bug reports, sign-in and port previews had the same fault and are fixed too (#261).
+- On Windows, the minimize, maximize and close buttons line up with the rest of the header and follow the window card's rounded corner. They were too high, and their square hover cut into it.
+- Opening the Git page's branch picker no longer crashes development builds while a screen reader or other assistive app is connected. A branch listed under both **Recent** and **Local** is now announced in both places.
+- **Fetch**, **Pull** and **Push** on the full-window Git page are no longer cut off at the top and bottom at larger font sizes or spacing densities.
+
+## [0.2.33] - 2026-12-24
+
+### Added
+
+- Agent pointer for computer use, model labels, Fast mode and menu polish (#260)
+- Comment on diff lines and hold threads with the agent (#259)
+
+### Fixed
+
+- Follow the Windows time format for System (#258)
+
+## [0.2.31] - 2026-12-24
+
+### Added
+
+- Comment on lines in Review. Use the **+** in the gutter, drag it for a range, or press `m`. Comments wait above the message box as drafts and go out together with what you type.
+- The agent answers in the thread: it replies, resolves what it fixed and can leave comments of its own. **Resolve**, **Reopen** and **Reply** are on each thread, and `t` / `Shift+t` step through the open ones. Threads are saved in the pi session; one whose code has changed is marked **Outdated**.
+- The model picker labels your **Default** model and the model pi recommends for each provider (**Recommended**).
+- The thinking picker labels the level new sessions start on (**Default**) and, where the model's maker publishes one, the level it advises (**Recommended**).
+- **Fast** switch in the message box for OpenAI models that support it. Replies come sooner and use more: the switch says how much (2× or 2.5×) before you turn it on, and its bolt turns gold while it is on. It is off by default and set per session.
+- Computer use shows what the agent is doing. A pointer glides to each target in the live picture and over the real app window, with a ring where a click lands, and a badge names the action under way ("Clicking", "Typing"). It never moves your own mouse and your clicks go through it.
+- Turn **App control** on from the chat. When the agent asks for an app while it is off, a card offers to turn it on and the agent carries on. You still allow each app once per chat.
+- Take a model off **Recents** in the model picker: hover its row and click **×**, or press `Shift+Delete` (`⇧⌫` works too).
+
+### Changed
+
+- Favorite models in the model picker carry a filled gold star.
+- File names in chat that open in Orbit are no longer underlined. In the **Changed files** card the whole row opens the file and lights up on hover.
+- Dropdowns with nothing chosen ("pi default", "Choose base", "Label") show muted placeholder text, so a set value stands out. Settings dropdowns share a minimum width, and short ones open without a search box.
+- Every menu fades in from the control that opened it, fold-out arrows turn instead of swapping, copy buttons fade to a green tick, and the Git page's branch and stage dialogs fade in. Some of them used to appear at once.
+- Shortcut keys show larger, centered marks with less empty space around them, and look the same in pickers, hints and Settings.
+
+### Fixed
+
+- The arrows on the Usage page's filters and on **Open in** turn when their menu opens. A filter's arrow used to point up whenever a filter was set, and screen readers heard its menu as open.
+- Clicking the template button on a new issue or pull request while its menu is open closes the menu. It used to open again on the same click.
+- Switching back to a model restores the thinking level you last used on it. It used to start at pi's default level every time.
+- The **Columns** and **Export** menus on the Usage page open under their own button instead of beside it.
+- The **Machine** menu in Settings opens right under its button, and clicking the button again closes it.
+- Highlighted rows in menus and pickers follow the menu's rounded corners, so the gap around them is even.
+- Section titles in menus and pickers, and the counts beside them, line up with the rows under them.
+- Resuming an SSH session from New Task no longer mixes the two places' unsent text, quotes and attachments, and leaving a chat that pi has not named yet with an empty message box no longer clears the New Task draft.
+- Automatic clean-up no longer says it archived the same old sessions at every launch. **Clean up now** tells you when there is nothing to clean up.
+- Opening a file's diff in Review from the Git page lands on that file.
+- In a partly staged diff, collapsed lines you expand belong to the right file.
+- Diffs no longer drop a removed line that starts with `-- `, as SQL and Lua comments do, or an added one that starts with `++ `. The line numbers after it are right too.
+- On Windows, **Settings → Appearance → Time format → System** now follows your Windows time format. It always showed 24-hour times before.
+
+## [0.2.32] - 2026-12-23
+
+### Added
+
+- Todo and plan tool calls open as a checklist that marks each item done, in progress, pending or cancelled. Search and find results open as a list grouped by file, with match counts. Long lists fold ([#150](https://github.com/imrj05/orbit/issues/150)).
+- Orbit warns before a send when the images in a chat exceed what the provider accepts in one request, and says how to fix it. It warns only when the limit is known ([#146](https://github.com/imrj05/orbit/issues/146)).
+- Custom providers from `models.json` can have more than one account, each with its own API key. Add one under Settings → Providers & models → the provider → **Accounts** ([#243](https://github.com/imrj05/orbit/issues/243)).
+- Type `!command` in the message box to run a shell command in the session's folder. The output streams above the box and joins the conversation; `!!command` keeps it from the model. Escape or **Stop** ends it ([#240](https://github.com/imrj05/orbit/issues/240)).
+- **Session Tree…** in the command palette shows every branch of a session and continues from the message you choose. **Open Parent Session** opens the session this one came from, and **New Task Linked to This Session** starts one that records it ([#240](https://github.com/imrj05/orbit/issues/240)).
+- **Export Whole Session as HTML…** saves everything in a session as one page, after saying what it contains ([#240](https://github.com/imrj05/orbit/issues/240)).
+- **Next Model** (⌘⇧I) and **Next Thinking Level** (⌘⇧L) switch without opening a menu. On Windows and Linux use Ctrl ([#240](https://github.com/imrj05/orbit/issues/240)).
+- Orbit now describes itself to screen readers. Buttons, switches, dialogs and settings have names and states; chats read as messages with headings; and run status, notifications and the highlighted row in the command palette and pickers are announced ([#151](https://github.com/imrj05/orbit/issues/151)).
+
+### Changed
+
+- Settings pages use more of the window: their content can now be up to 1040px wide, up from 768px.
+- Search and find rows in the transcript show what was searched for, then the folder.
+- Orbit no longer applies its unused account-routing patch to pi. Your accounts work as before ([#242](https://github.com/imrj05/orbit/issues/242)).
+
+## [0.2.31] - 2026-12-22
+
+### Changed
+
+- Your plan's usage limit is back in the title bar and no longer shows under the message box. MCP status is in the same menu, under **MCP**; it takes the button's place only when no provider reports usage.
+
+### Fixed
+
+- Holding ⌘ (Ctrl on Windows and Linux) to see the session shortcuts no longer makes the sidebar rows jump.
+- Orbit no longer leaves a small `subagents-status-….json` file in `~/.orbit-pi` for every session. Leftover files from earlier versions are removed when Orbit starts.
+
+## [0.2.30] - 2026-12-22
+
 ### Added
 
 - **Continue** opens a running or idle chat directly from Settings → Runtime → Parked processes.
@@ -18,10 +133,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Quick Open File (⌘O or Ctrl+O), folder depth controls and a clickable pinned parent path in Explorer ([#148](https://github.com/imrj05/orbit/issues/148)).
 
+- Remove one queued message with its **Remove** button. The others stay in order.
+
 - Queued follow-ups now appear at the end of the transcript until pi takes them. **Clear queue** removes all queued follow-ups and steering messages ([#145](https://github.com/imrj05/orbit/issues/145)).
 
 ### Changed
 
+- **Orbit** and **Orbit Light** are now neutral grey with blue links, and are the default for new installs. If you use Orbit, its colors change; to keep the old warm tone, choose **Coral** in **Settings → Appearance → Accent color**. Other themes keep their colors.
+- Cards, menus, buttons and fields have rounder corners and a clearer one-pixel edge in every theme.
+- Buttons, pickers, badges, fields, switches, tabs, menus, dialogs and notifications share one simpler look. A switch that is on uses your accent color instead of green, and a confirming **Delete** button is solid red.
+- The sidebar is plainer: project icons lose their colored tiles, New session and search show their shortcuts, and a session that is running or waiting for you says so where its time was.
+- The composer keeps the project, branch, folder and usage in one row under the message box, on a new task and in a conversation. In a narrow window, access and workflow show icons only.
+- Your plan's usage limit now shows beside the composer on a new task, and in a conversation once 75% is used. The top bar shows your MCP servers instead.
+- Buttons, dropdowns and tabs in the same row are now the same height across the app.
+- The file viewer is easier to read: more room around the code, the current line is highlighted, and the file name stands out from its folder. Its toolbar can copy the path or show the file in your file manager, and Markdown files have **Preview** and **Edit** side by side.
+- A file the viewer can't show now has buttons to open it in its default app or show it in your file manager.
+- Badges in a Markdown file show as links instead of raw text.
+- Clicking a project file in the chat opens it in Orbit's file viewer. This works for file names in the answer (including ones without an extension, like `Makefile`), tool rows and the changed-files card. **Open** in the right-click menu uses the viewer too, when it can show the file.
+- Adding or editing an MCP server opens a panel beside the list, so the page stays visible. Clicking the page won't discard something you typed.
+- Settings is easier to scan: a narrower page, clearer group titles, shorter descriptions, and each page's main action beside its title. Skills and Subagents show their list and details side by side. In a narrow window they show one at a time, with a button back to the list.
+- Usage shows the total cost inside its chart, with each model's name, cost and share beside it. Charts use new colors.
+- Git's title bar, History and Graph are simpler, and History has more room for search.
+- Permission requests fit on one line, with clearer buttons.
+- The window can now be as narrow as 720px. As it narrows, Review and the other side panels open on top of the conversation instead of squeezing it, and below 960px the sidebar hides; press ⌘B to open it over the page. Everything returns when you widen the window.
+- Press Escape to close a panel that is open on top of the conversation. If a task is running, press Escape again to stop it.
+- Conversations and the message box fill the window instead of stopping at a fixed width.
+- The terminal runs across the whole window, under Review and the other side panels.
+- **Review** has its own button in the title bar, beside the change counts, and shows its controls on one line when there is room.
+- The command palette is larger, with shortcuts and session times on the right.
+- Text fields show a ring when they have the keyboard, and turn red when a value is not accepted.
+- Small buttons and switches are easier to click.
+- Interface text is slightly smaller, while messages and the composer keep their size. Inter is the default interface font; a font you already chose is unchanged.
 - Updated navigation, controls and tool icons to Hugeicons Stroke Rounded, retaining the custom New Session icon.
 - The composer’s Send plane folds into a Stop square and returns when the run ends. Reduce Motion skips the transition.
 - The `/`-command and `@`-file list takes the highlighted entry with `→` as well as Tab and Enter, and `→` in the empty composer takes the suggested next message the way Tab does. A plain `→` still moves the caret when there is nothing on offer, and modified arrows are untouched.
@@ -38,6 +180,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Orbit stays responsive while opening large workspaces. File watching starts in the background, and the home directory and very large trees watch only their top level.
 
+- On macOS, a Git action or another quick command could rarely freeze until pi exited, if both started at the same moment.
+- Numbers such as costs and token counts are no longer cut off ("$10…") when there is room for them.
+- Review returns to the width you gave it after you make the window narrow and wide again.
 - On Wayland, Orbit opens with the compositor's window layout, keeping desktop gaps and borders visible.
 
 - A message you send keeps its line breaks. New lines, indentation and empty lines were joined into one paragraph in the chat, although pi always received them as typed. Extra empty lines are kept before code blocks, headings, lists, quotes and tables too.
@@ -3992,7 +4137,7 @@ not asked on every turn.
 - In-transcript find (⌘F) and a full-window image lightbox.
 - Native macOS app bundle, Developer-ID signed and notarizable.
 
-[Unreleased]: https://github.com/imrj05/orbit/compare/v0.2.29...HEAD
+[Unreleased]: https://github.com/imrj05/orbit-pi/compare/v0.2.34...HEAD
 [0.0.1]: https://github.com/imrj05/orbit/releases/tag/v0.0.1
 [0.0.2]: https://github.com/imrj05/orbit/releases/tag/v0.0.2
 [0.0.3]: https://github.com/imrj05/orbit/releases/tag/v0.0.3
@@ -4042,3 +4187,8 @@ not asked on every turn.
 [0.2.27]: https://github.com/imrj05/orbit/releases/tag/v0.2.27
 [0.2.28]: https://github.com/imrj05/orbit/releases/tag/v0.2.28
 [0.2.29]: https://github.com/imrj05/orbit/releases/tag/v0.2.29
+[0.2.30]: https://github.com/imrj05/orbit/releases/tag/v0.2.30
+[0.2.31]: https://github.com/imrj05/orbit/releases/tag/v0.2.31
+[0.2.32]: https://github.com/imrj05/orbit/releases/tag/v0.2.32
+[0.2.33]: https://github.com/imrj05/orbit/releases/tag/v0.2.33
+[0.2.34]: https://github.com/imrj05/orbit-pi/releases/tag/v0.2.34

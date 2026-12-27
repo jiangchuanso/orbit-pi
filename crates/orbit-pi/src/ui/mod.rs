@@ -26,6 +26,7 @@
 //!    treatment, not a component variant — and glass off must leave geometry
 //!    untouched.
 
+pub(crate) mod a11y;
 pub(crate) mod avatar;
 pub(crate) mod banner;
 pub(crate) mod button;
@@ -36,6 +37,7 @@ pub(crate) mod chrome;
 pub(crate) mod confirm;
 pub(crate) mod dialog;
 pub(crate) mod diff;
+pub(crate) mod drawer;
 pub(crate) mod feedback;
 pub(crate) mod field;
 pub(crate) mod glyph;

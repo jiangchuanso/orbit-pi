@@ -2,7 +2,7 @@ use super::format::*;
 use super::*;
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::menu::MenuKey;
-use crate::ui::popover::anchored_menu;
+use crate::ui::popover::{anchored_hover_card, popover_enter_from};
 use crate::ui::popover::row_menu;
 use crate::ui::prelude::*;
 use crate::ui::style::text::{section_count, section_label};
@@ -27,7 +27,7 @@ use crate::ui::row::{nav_row, nav_row_fill, NavRowHeight};
 /// session card's and the New session row's, so the rail has one tile column
 /// and one text edge.
 pub(super) fn sidebar_row_inset(theme: &Theme) -> Pixels {
-    DynamicSpacing::Base08.px(theme)
+    DynamicSpacing::Base12.px(theme) - BORDER_WIDTH
 }
 
 /// A "Needs you" row's leading inset: a list row's, less the panel's own
@@ -40,7 +40,7 @@ fn attention_row_inset(theme: &Theme) -> Pixels {
 /// list's 8px gutter, a row's hairline and its trailing inset. The search
 /// keycap, the section row's buttons and the rows' ages all end here.
 pub(super) fn sidebar_trailing_edge(theme: &Theme) -> Pixels {
-    px(8.) + BORDER_WIDTH + DynamicSpacing::Base08.px(theme)
+    px(8.) + BORDER_WIDTH + sidebar_row_inset(theme)
 }
 
 /// The space between the section row and the list. Group headers bring their
@@ -62,13 +62,11 @@ pub(super) fn sidebar_tile_gap(theme: &Theme) -> Pixels {
     DynamicSpacing::Base08.px(theme)
 }
 
-/// How far a grouped session row sits in from its project header: one tile
-/// and the gap after it. The header's text starts at its hairline, its inset,
-/// its tile and that gap; the session card's title starts at this indent, the
-/// same hairline and the same inset — so a session title lines up under its
-/// project's name and the rail reads on one text edge (the B layout).
+/// How far a grouped session row sits in from its project header: one icon, the
+/// gap after it, and a small step, so the row's wash clears the tree guide and
+/// its title reads as nested under the project's name.
 fn session_indent(theme: &Theme) -> Pixels {
-    sidebar_tile(theme) + sidebar_tile_gap(theme)
+    sidebar_tile(theme) + sidebar_tile_gap(theme) + DynamicSpacing::Base04.px(theme)
 }
 
 /// Horizontal centre of the header's project tile, where the tree guide under
@@ -95,7 +93,7 @@ pub(super) fn nested_group_row(row: impl IntoElement, theme: &Theme) -> AnyEleme
     div()
         .relative()
         .w_full()
-        .py(DynamicSpacing::Base02.px(theme))
+        .py(DynamicSpacing::Base01.px(theme))
         .pl(session_indent(theme))
         .child(tree_guide(theme))
         .child(row)
@@ -1256,7 +1254,10 @@ fn session_status_lane(
             )
         });
     match status_lane_tip(lane, status) {
-        Some(tip) => lane_el.tip(tip).into_any_element(),
+        Some(tip) => lane_el
+            .id("session-status")
+            .role(gpui::Role::Image)
+            .tip(tip).into_any_element(),
         None => lane_el.into_any_element(),
     }
 }
@@ -1319,23 +1320,18 @@ fn project_icon(
     logo: Option<&Arc<Image>>,
     status_icon: Option<&SharedString>,
     size: IconSize,
-    tinted: bool,
     theme: &Theme,
 ) -> AnyElement {
-    // Untinted project glyphs inherit the theme accent; an explicitly neutral
-    // mark stays neutral.
+    // An untinted project glyph is neutral, like every other icon in the rail;
+    // only a tint the user picked adds a hue.
     let tint = match mark.tint.as_deref() {
-        None => theme.accent_text,
+        None => theme.text_secondary,
         key => workspace_mark::tint_color(theme, key),
     };
-    // Every project mark takes the same slot: one size, so names line up down
-    // the list. A header's glyph sits on a tile washed with its own hue
-    // (`Theme::tile_wash`), so the project's colour is the one anchor a group
-    // carries; a logo fills the slot itself (corners softly clipped,
-    // letterboxed if wide) and needs no wash behind it. A mark inside a
-    // session's meta line stays bare: it is metadata, not an anchor.
-    let tile = size.px(theme) + DynamicSpacing::Base08.px(theme);
-    let radius = Radius::Medium.px(theme);
+    // Every project mark takes the same bare slot, so names line up down the
+    // list. A logo fills it, corners softly clipped, letterboxed if wide.
+    let tile = sidebar_tile(theme);
+    let radius = Radius::Small.px(theme);
     let frame = div()
         .flex_none()
         .size(tile)
@@ -1343,10 +1339,7 @@ fn project_icon(
         .overflow_hidden()
         .flex()
         .items_center()
-        .justify_center()
-        // A bare glyph has no tile to be centred in: it starts where a logo
-        // would, on the line's own edge.
-        .when(!tinted, |frame| frame.justify_start());
+        .justify_center();
     let has_custom_icon = mark
         .icon
         .as_deref()
@@ -1371,15 +1364,14 @@ fn project_icon(
         .cloned()
         .unwrap_or_else(|| workspace_mark::icon_path(mark.icon.as_deref()));
     frame
-        .when(tinted, |frame| frame.bg(theme.tile_wash(tint)))
         .child(icon_dyn(path, inner_size, tint))
         .into_any_element()
 }
 
-/// The side of a sidebar tile: a project mark, the New session tile. Shared so
-/// the column of tiles and the text edge after them line up down the rail.
+/// The side of a sidebar row's icon slot: a project mark, New session, Search.
+/// Shared so the icons and the text edge after them line up down the rail.
 pub(super) fn sidebar_tile(theme: &Theme) -> Pixels {
-    IconSize::Medium.px(theme) + DynamicSpacing::Base08.px(theme)
+    IconSize::Medium.px(theme)
 }
 
 #[derive(Clone)]
@@ -1839,7 +1831,7 @@ pub(crate) fn render_side_row(
             div()
                 .w_full()
                 .pt(DynamicSpacing::Base12.px(&theme))
-                .pb(DynamicSpacing::Base02.px(&theme))
+                .pb(DynamicSpacing::Base01.px(&theme))
                 .group("workspace-row")
                 .child(crate::motion::hover(
                     nav_row(
@@ -1848,7 +1840,7 @@ pub(crate) fn render_side_row(
                         NavRowHeight::Header,
                     )
                     .pl(sidebar_row_inset(&theme))
-                    .pr(DynamicSpacing::Base06.px(&theme))
+                    .pr(sidebar_row_inset(&theme))
                     .relative()
                     .gap(sidebar_tile_gap(&theme))
                     .cursor_pointer()
@@ -1931,15 +1923,13 @@ pub(crate) fn render_side_row(
                         }
                     })
                     // The project mark and name are the sidebar's group
-                    // anchors: a full-size glyph and a semibold name so they
-                    // read at a glance over the sessions below, CJK names
-                    // included (#166).
+                    // anchors: the name is a step heavier than the sessions
+                    // under it, CJK names included (#166).
                     .child(project_icon(
                         &mark,
                         workspace_logo,
                         workspace_icon,
                         IconSize::Medium,
-                        true,
                         &theme,
                     ))
                     .child(
@@ -1948,7 +1938,7 @@ pub(crate) fn render_side_row(
                             .min_w_0()
                             .overflow_hidden()
                             .text_size(TextSize::Default.px(&theme))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             // Keep the user's project hue on the name as
                             // well as its mark (issue #78).
                             .text_color(workspace_mark::label_ink(&theme, mark.tint.as_deref()))
@@ -1999,6 +1989,28 @@ pub(crate) fn render_side_row(
                                 })
                         }),
                     )
+                    // The disclosure sits with the row's actions: it shows on
+                    // hover, and stays while the group is folded, when nothing
+                    // else says the header hides rows.
+                    .child({
+                        let chevron = div()
+                            .debug_selector(|| "sidebar-project-chevron".into())
+                            .flex_none()
+                            .child(crate::ui::icon::disclosure_chevron(
+                                format!("workspace-caret-{label}"),
+                                !*collapsed,
+                                IconSize::XSmall.px(&theme),
+                                theme.text_muted,
+                                &theme,
+                            ));
+                        crate::motion::follow(
+                            chevron.id(ElementId::Name(format!("workspace-fold-{label}").into())),
+                            workspace_header_fade(&label),
+                            "workspace-row",
+                            &theme,
+                            *collapsed,
+                        )
+                    })
                     // Session count, pinned to the header's right edge.
                     // Bare muted figures, right-aligned in a fixed slot:
                     // metadata, not a control, so it carries no fill that
@@ -2014,31 +2026,11 @@ pub(crate) fn render_side_row(
                             div()
                                 .debug_selector(|| "sidebar-project-count".into())
                                 .flex_none()
-                                .min_w(ButtonSize::Compact.height(&theme))
-                                .flex()
-                                .justify_end()
                                 .text_size(TextSize::XSmall.px(&theme))
                                 .text_color(theme.text_muted)
                                 .child(crate::ui::text::number(("project-count", row_ix), format!("{count}"))),
                         )
-                    })
-                    // The disclosure rides the trailing edge, so the tile —
-                    // not a chevron — opens the row and the header's text
-                    // shares the session titles' edge.
-                    .child(
-                        div()
-                            .debug_selector(|| "sidebar-project-chevron".into())
-                            .flex_none()
-                            .child(icon(
-                                if *collapsed {
-                                    "icons/chevron-right.svg"
-                                } else {
-                                    "icons/chevron-down.svg"
-                                },
-                                IconSize::XSmall.px(&theme),
-                                theme.text_muted,
-                            )),
-                    ),
+                    }),
                     workspace_header_fade(&label),
                     &theme,
                     nav_row_fill(&theme, false, cursor || menu_open),
@@ -2206,8 +2198,6 @@ pub(crate) fn render_side_row(
                 _ => unreachable!(),
             };
             let local = remote.is_none();
-            let session_for_click = session.clone();
-            let remote_for_click = remote.map(|row| (row.host.clone(), row.session.clone()));
             let active = remote.map_or_else(
                 || active_path == Some(session.path.as_path()),
                 |row| row.active,
@@ -2249,7 +2239,26 @@ pub(crate) fn render_side_row(
                 archived_paths.contains(&session.path)
             };
             let this = this.clone();
-            let this_for_row = this.clone();
+            let open = Rc::new({
+                let this = this.clone();
+                let session = session.clone();
+                let remote = remote.map(|row| (row.host.clone(), row.session.clone()));
+                move |window: &mut Window, cx: &mut App| {
+                    let session = session.clone();
+                    this.update(cx, |app, cx| {
+                        // A click is a mouse hand-off: leave keyboard nav and
+                        // hand focus back to the composer so typing resumes.
+                        app.clear_session_card(cx);
+                        app.sidebar_cursor = None;
+                        if let Some((host, session)) = remote.clone() {
+                            app.open_remote_session(host, session, cx);
+                        } else {
+                            app.on_open_session(session, cx);
+                        }
+                        window.focus(&app.input.read(cx).focus_handle(cx), cx);
+                    });
+                }
+            });
             let this_for_menu = this.clone();
             let menu = match remote {
                 Some(row) => session_menu.filter(|m| {
@@ -2282,7 +2291,6 @@ pub(crate) fn render_side_row(
             // nothing writes the file back (#166).
             let deletable = !running;
             // Keep titles still; the status icon communicates background activity.
-            let title = session_title(ix, session.title.clone().into(), theme, false);
             // Indented under its workspace group so the list reads as a
             // tree. The open session is marked by `session_wash` alone:
             // no border, badge or heavier title repeats what the fill says.
@@ -2308,6 +2316,17 @@ pub(crate) fn render_side_row(
                 )
             });
             let nested = !show_workspace && group.is_some();
+            // Under a project the rows are a list of names, so they stay quiet
+            // and the open one is the bright one. A flat card's title is its
+            // heading and leads the lines below it.
+            let title = session_title(
+                ix,
+                session.title.clone().into(),
+                theme,
+                false,
+                nested,
+                active,
+            );
             let mut row = div()
                 .id(match remote {
                     Some(row) => ElementId::Name(
@@ -2317,7 +2336,7 @@ pub(crate) fn render_side_row(
                 })
                 .relative()
                 .w_full()
-                .py(DynamicSpacing::Base02.px(&theme))
+                .py(DynamicSpacing::Base01.px(&theme))
                 .when(nested, |row| {
                     row.pl(session_indent(&theme)).child(tree_guide(&theme))
                 })
@@ -2416,20 +2435,9 @@ pub(crate) fn render_side_row(
                         }
                     })
                 })
-                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                    let session = session_for_click.clone();
-                    this_for_row.update(cx, |app, cx| {
-                        // A click is a mouse hand-off: leave keyboard nav and
-                        // hand focus back to the composer so typing resumes.
-                        app.clear_session_card(cx);
-                        app.sidebar_cursor = None;
-                        if let Some((host, session)) = remote_for_click.clone() {
-                            app.open_remote_session(host, session, cx);
-                        } else {
-                            app.on_open_session(session, cx);
-                        }
-                        window.focus(&app.input.read(cx).focus_handle(cx), cx);
-                    });
+                .on_mouse_up(MouseButton::Left, {
+                    let open = open.clone();
+                    move |_, window, cx| open(window, cx)
                 });
             // Status sits beside the task. A one-line row is 28px tall, the
             // sidebar row height every other navigation row uses.
@@ -2443,6 +2451,16 @@ pub(crate) fn render_side_row(
             let mut card = nav_row(
                 div()
                     .id(ElementId::Name(row_name.clone().into()))
+                    // A list item is only a group on macOS: nothing would say
+                    // the row can be pressed, or which one is open.
+                    .role(gpui::Role::Tab)
+                    .aria_label(session.title.clone())
+                    .aria_selected(active)
+                    // The row around this card takes the mouse; a screen reader
+                    // presses the card.
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
+                        open(window, cx)
+                    })
                     .debug_selector(move || {
                         remote_selector
                             .clone()
@@ -2453,9 +2471,12 @@ pub(crate) fn render_side_row(
             )
             .group("srow")
             .relative()
-            .pl(sidebar_row_inset(&theme))
-            .pr(DynamicSpacing::Base08.px(&theme))
-            .py(DynamicSpacing::Base04.px(&theme))
+            .px(sidebar_row_inset(&theme))
+            .py(if show_workspace {
+                DynamicSpacing::Base06.px(&theme)
+            } else {
+                DynamicSpacing::Base04.px(&theme)
+            })
             .gap(DynamicSpacing::Base06.px(&theme));
             let age = sessions::relative_time(session.modified);
             // When enabled, line 2 is the prompt itself: the title is capped
@@ -2500,8 +2521,10 @@ pub(crate) fn render_side_row(
             let translucent = theme.wallpaper.active && theme.wallpaper.full_window;
             let preview_ink = if translucent {
                 theme.text_primary
-            } else {
+            } else if active {
                 theme.text_secondary
+            } else {
+                theme.text_muted
             };
             let meta_ink = if active || translucent {
                 preview_ink
@@ -2513,6 +2536,9 @@ pub(crate) fn render_side_row(
                 Some(SessionStatus::Disconnected.label())
             } else if remote.is_some_and(|row| row.cached) {
                 Some(tr!("remote_sessions.cached"))
+            } else if lane == StatusLane::Progress {
+                // A live run says so where its age would be.
+                status.map(SessionStatus::label)
             } else {
                 status_lane_words(lane)
             };
@@ -2521,7 +2547,6 @@ pub(crate) fn render_side_row(
             } else {
                 meta_ink
             };
-            let has_state = !matches!(lane, StatusLane::Idle | StatusLane::Unknown);
             let slot_text = sidebar_slot_text(slot_words, age, show_updated);
             let row_slot = div()
                 .debug_selector(|| "session-status-text".into())
@@ -2533,16 +2558,13 @@ pub(crate) fn render_side_row(
                 .text_color(slot_ink)
                 .children(slot_text);
             let shows_shortcut = local && show_shortcuts && slot <= 9;
+            // A state the reader has to act on outranks where the work is, so
+            // this slot never shrinks; the title or the branch gives way.
             let status_details = Some(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    // The badge's own padding hangs past the trailing edge, so
-                    // the age ends on it whether or not the badge is tinted.
-                    .when(!shows_shortcut, |line| {
-                        line.mr(-DynamicSpacing::Base04.px(&theme))
-                    })
                     .gap(DynamicSpacing::Base06.px(&theme))
                     .when(pinned, |line| {
                         line.child(icon(
@@ -2563,17 +2585,22 @@ pub(crate) fn render_side_row(
                             .debug_selector(|| "session-status-badge".into())
                             .flex()
                             .items_center()
-                            .gap(DynamicSpacing::Base02.px(&theme))
-                            .px(DynamicSpacing::Base04.px(&theme))
-                            .py(DynamicSpacing::Base01.px(&theme))
-                            .rounded(Radius::Small.px(&theme))
-                            .when(has_state, |badge| {
-                                badge.bg(status_lane_ink(lane, &theme).opacity(0.10))
+                            .gap(DynamicSpacing::Base04.px(&theme))
+                            // Nothing to report reserves nothing: the age sits
+                            // at the edge and the title keeps the room.
+                            .when(status_lane_icon(lane).is_some(), |badge| {
+                                badge.child(session_status_lane(ix, lane, status, theme))
                             })
-                            .child(session_status_lane(ix, lane, status, theme))
                             .child(row_slot),
                     ),
             );
+            // A three-line card reports its state on the meta line, beside where
+            // the work happens; a one-line row reports it beside the title.
+            let (title_status, meta_status) = if show_location {
+                (None, status_details)
+            } else {
+                (status_details, None)
+            };
             card = card.child(
                 div()
                     .flex_1()
@@ -2583,7 +2610,7 @@ pub(crate) fn render_side_row(
                     .justify_center()
                     // Title and preview are one unit: a tight inner gap, the
                     // row's own inset doing the separating between sessions.
-                    .gap(DynamicSpacing::Base02.px(&theme))
+                    .gap(DynamicSpacing::Base04.px(&theme))
                     // Keep session indicators beside the title.
                     .child(
                         div()
@@ -2592,14 +2619,26 @@ pub(crate) fn render_side_row(
                             .items_center()
                             .gap(DynamicSpacing::Base06.px(&theme))
                             .child(title)
-                            .children(status_details)
+                            // Holding ⌘ must move nothing: the keys are taller
+                            // than the line, so they take no height from it, and
+                            // they sit inside the state so it keeps the edge.
+                            // Only the title gives way.
                             .when(shows_shortcut, |line| {
                                 line.child(
-                                    div()
-                                        .debug_selector(move || format!("session-shortcut-{slot}"))
-                                        .child(kbd_shortcut(&format!("secondary-{slot}"), &theme)),
+                                    div().flex_none().h_0().flex().items_center().child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("session-shortcut-{slot}")
+                                            })
+                                            .flex_none()
+                                            .child(kbd_shortcut(
+                                                &format!("secondary-{slot}"),
+                                                &theme,
+                                            )),
+                                    ),
                                 )
-                            }),
+                            })
+                            .children(title_status),
                     )
                     // App control while it runs, under the title: which
                     // apps the agent controls, or that it waits for you.
@@ -2628,7 +2667,7 @@ pub(crate) fn render_side_row(
                                         .text_size(TextSize::XSmall.px(&theme))
                                         .line_height(BufferLineHeight::Standard.relative())
                                         .text_color(meta_ink)
-                                        .tip(text.clone())
+                                        .text_tip(text.clone())
                                         .child(EllipsizedLine::new(text)),
                                 ),
                         )
@@ -2649,7 +2688,7 @@ pub(crate) fn render_side_row(
                                     .text_size(TextSize::Small.px(&theme))
                                     .line_height(BufferLineHeight::Standard.relative())
                                     .text_color(preview_ink)
-                                    .tip(message.clone())
+                                    .text_tip(message.clone())
                                     .child(EllipsizedLine::new(message)),
                             ),
                         )
@@ -2678,7 +2717,7 @@ pub(crate) fn render_side_row(
                                             .overflow_hidden()
                                             .text_size(TextSize::XSmall.px(&theme))
                                             .text_color(meta_ink)
-                                            .tip(location)
+                                            .text_tip(location)
                                             .child(EllipsizedLine::new(host)),
                                     )
                                 })
@@ -2695,8 +2734,7 @@ pub(crate) fn render_side_row(
                                                 &mark,
                                                 workspace_logo,
                                                 workspace_icon,
-                                                IconSize::XSmall,
-                                                false,
+                                                IconSize::Medium,
                                                 &theme,
                                             ))
                                             .child(
@@ -2709,7 +2747,7 @@ pub(crate) fn render_side_row(
                                                         &theme,
                                                         mark.tint.as_deref(),
                                                     ))
-                                                    .tip(workspace_label.clone())
+                                                    .text_tip(workspace_label.clone())
                                                     .child(EllipsizedLine::new(
                                                         workspace_label.clone(),
                                                     )),
@@ -2732,7 +2770,7 @@ pub(crate) fn render_side_row(
                                             .overflow_hidden()
                                             .text_size(TextSize::XSmall.px(&theme))
                                             .text_color(meta_ink)
-                                            .tip(branch.name.clone())
+                                            .text_tip(branch.name.clone())
                                             .child(EllipsizedLine::new(branch.name.clone())),
                                     )
                                     // Divergence is read on the open session's row;
@@ -2759,7 +2797,8 @@ pub(crate) fn render_side_row(
                                         },
                                     )
                                 })
-                                .when(branch.is_none(), |line| line.child(div().flex_1())),
+                                .when(branch.is_none(), |line| line.child(div().flex_1()))
+                                .children(meta_status),
                         )
                     }),
             );
@@ -2797,7 +2836,7 @@ pub(crate) fn render_side_row(
                     providers: sessions::cached_session_providers(&session.path),
                 };
                 card = card.child(div().absolute().top_0().right_0().size(px(0.)).child(
-                    anchored_menu(
+                    anchored_hover_card(
                         Anchor::TopLeft,
                         point(tooltip::offset_x(&theme), px(0.)),
                         SessionCardPopup {
@@ -2825,11 +2864,24 @@ pub(crate) fn render_side_row(
 /// A session row's title. Quiet rows render as one truncated line; a running
 /// row paints the shadcn `shimmer` — a highlight band sweeping across the
 /// glyphs — driven by `with_animation` (self-repainting, no app tick).
-fn session_title(id: usize, title: SharedString, theme: Theme, running: bool) -> AnyElement {
-    let color = theme.text_primary;
-    // One weight for every row: the open session is marked by its fill, so a
+fn session_title(
+    id: usize,
+    title: SharedString,
+    theme: Theme,
+    running: bool,
+    nested: bool,
+    active: bool,
+) -> AnyElement {
+    // Only primary text has a contrast floor over a full-window wallpaper.
+    let on_picture = theme.wallpaper.active && theme.wallpaper.full_window;
+    let color = if nested && !active && !on_picture {
+        theme.text_secondary
+    } else {
+        theme.text_primary
+    };
+    // One weight per kind of row: the open session is marked by its fill, so a
     // title never changes width when the selection moves.
-    let weight = FontWeight::MEDIUM;
+    let weight = if nested { FontWeight::NORMAL } else { FontWeight::MEDIUM };
     let size = TextSize::Default.px(&theme);
     let line_height = BufferLineHeight::Standard.relative();
     if !running {
@@ -3211,6 +3263,8 @@ pub(crate) fn session_menu_popup(
         Anchor::TopLeft,
         TextSize::Default.px(&theme) + DynamicSpacing::Base06.px(&theme),
         popup,
+        "session-menu-in",
+        &theme,
     )
 }
 
@@ -3618,6 +3672,8 @@ pub(crate) fn workspace_menu_popup(
         Anchor::TopLeft,
         ButtonSize::Compact.height(&theme) + popover::MENU_OFFSET,
         popup,
+        "workspace-menu-in",
+        &theme,
     )
 }
 
@@ -3814,7 +3870,7 @@ pub(crate) fn sidebar_options_button(
 ) -> impl IntoElement + use<> {
     let this_for_popup = this.clone();
     IconButton::new("sidebar-options", "icons/sort.svg")
-        .size(ButtonSize::Default)
+        .size(ButtonSize::Medium)
         .tip(tr!("sidebar.options"))
         .open(open)
         .faded(&theme, move |button| {
@@ -4069,13 +4125,19 @@ fn sidebar_show_popup(
                 )),
         );
     // Bespoke: a submenu inside the already-deferred options popup; deferring it
-    // again (as anchored_menu does) would paint it apart from its parent.
+    // again (as anchored_popover does) would paint it apart from its parent.
     anchored()
         .position_mode(AnchoredPositionMode::Local)
         .anchor(Anchor::TopLeft)
         .offset(point(popover::MENU_OFFSET, px(0.)))
         .snap_to_window_with_margin(popover::WINDOW_MARGIN)
-        .child(popup)
+        // It opens beside its row, so it travels sideways out of it.
+        .child(popover_enter_from(
+            Anchor::LeftCenter,
+            "sidebar-show-in",
+            div().child(popup),
+            &theme,
+        ))
         .into_any_element()
 }
 
@@ -4310,6 +4372,7 @@ fn save_layout_row(
         .child(
             IconButton::new("layout-name-cancel", "icons/x.svg")
                 .size(ButtonSize::Compact)
+                .tip(tr!("sidebar.cancel"))
                 .faded(theme, |el| {
                     el.on_mouse_up(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
@@ -4321,6 +4384,7 @@ fn save_layout_row(
             IconButton::new("layout-name-save", "icons/check.svg")
                 .size(ButtonSize::Compact)
                 .ink(save_theme.accent_text)
+                .tip(tr!("common.save"))
                 .faded(theme, |el| {
                     el.on_mouse_up(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
@@ -5041,6 +5105,7 @@ impl OrbitApp {
             self.project_panel
                 .update(cx, |panel, cx| panel.set_width(px(width), cx));
         }
+        self.session_details_w = layout.details_width.map(px);
         if let Some(width) = layout.sidepane_width {
             self.sidepane
                 .update(cx, |pane, cx| pane.set_width(px(width), cx));
@@ -6161,19 +6226,18 @@ impl OrbitApp {
     /// text mirrors into `sidebar_query`, which both the row builder and
     /// keyboard navigation read.
     pub(super) fn sidebar_search_bar(&self, theme: Theme) -> AnyElement {
-        // On the rail's columns rather than a picker's: the glass is centred
-        // where the New session tile is, and the query starts on the text
-        // column beside it.
-        let glass_inset = (sidebar_tile(&theme) - IconSize::Medium.px(&theme)) / 2.;
+        // A plain row on the rail's columns, not a boxed field: the glass sits
+        // in the icon slot and the query starts on the text column beside it.
         let query = div()
             .debug_selector(|| "sidebar-search-query".into())
             .w_full()
             .child(self.sidebar_search.clone());
         let field = search_field(query, &theme)
             .w_full()
-            .pl(BORDER_WIDTH + sidebar_row_inset(&theme) + glass_inset)
+            .h(ButtonSize::Large.height(&theme))
+            .pl(BORDER_WIDTH + sidebar_row_inset(&theme))
             .pr(sidebar_trailing_edge(&theme) - px(8.))
-            .gap(glass_inset + sidebar_tile_gap(&theme))
+            .gap(sidebar_tile_gap(&theme))
             .when(self.sidebar_query.is_empty(), |field| {
                 field.child(
                     div()
@@ -6183,7 +6247,12 @@ impl OrbitApp {
                             crate::commands::CommandId::ToggleCommandPalette,
                             false,
                         ))
-                        .child(kbd_shortcut(crate::platform::shortcuts::PALETTE, &theme)),
+                        .children(
+                            crate::commands::primary_chord(
+                                crate::commands::CommandId::ToggleCommandPalette,
+                            )
+                            .map(|chord| crate::ui::kbd::shortcut_text(&chord, &theme)),
+                        ),
                 )
             });
         let clear = (!self.sidebar_query.is_empty()).then(|| {
@@ -6674,6 +6743,7 @@ impl OrbitApp {
             self.set_sidebar_attention(None, cx);
             return;
         }
+        self.close_sidebar_over(cx);
         self.sidebar_cursor = None;
         window.focus(&self.input.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -6784,29 +6854,21 @@ mod tests {
         assert!(!source[header - 400..header].contains(".truncate()"));
     }
 
-    /// A header's project glyph sits on a tile washed with its own hue (the
-    /// B layout), and nothing else: the wash is the one named strength
-    /// (`Theme::tile_wash`), only a tinted glyph gets it, a logo fills the
-    /// slot with no face behind it, and no tile draws a hairline.
+    /// A project's mark is a bare glyph or logo in the rail's icon slot: no
+    /// face, no hairline, one size.
     #[test]
-    fn project_tiles_wash_their_glyph_and_nothing_else() {
+    fn project_marks_are_bare() {
         let source = include_str!("sidebar.rs");
         let start = source.find("fn project_icon(").expect("project_icon");
         let end = start + source[start..].find("\n}\n").expect("fn end");
         let body = &source[start..end];
-        assert_eq!(body.matches(".bg(").count(), 1, "one face");
-        assert!(
-            body.contains(".when(tinted, |frame| frame.bg(theme.tile_wash(tint)))"),
-            "the face is the glyph's own wash, and only on a tinted tile"
-        );
-        let logo = body.find("if let Some(logo) = logo").expect("logo branch");
-        let wash = body.find("frame.bg(theme.tile_wash").expect("wash");
-        assert!(logo < wash, "a logo returns before any wash is painted");
+        assert!(!body.contains(".bg("), "no face behind the mark");
         assert!(!body.contains(".border_1()"), "no hairline");
         assert!(body.contains(".size(tile)\n"), "a logo fills the slot");
     }
 
     struct SessionRowProbe {
+        shortcuts: bool,
         app: Entity<OrbitApp>,
         session: SessionInfo,
         status: Option<SessionStatus>,
@@ -6863,7 +6925,7 @@ mod tests {
                 self.header.is_none(),
                 false,
                 self.show_updated,
-                false,
+                self.shortcuts,
                 &Rc::default(),
                 &Rc::default(),
                 &Rc::default(),
@@ -6926,8 +6988,9 @@ mod tests {
                     status,
                     active,
                     show_updated,
-                    header: None,
+                    header: Some(session.cwd.clone()),
                     computer: None,
+                    shortcuts: false,
                     theme,
                 })
             });
@@ -6942,10 +7005,14 @@ mod tests {
             };
             let center = |b: gpui::Bounds<gpui::Pixels>| b.origin.y + b.size.height / 2.;
             let title = bounds("session-title");
+            // A grouped row: the state shares the title's line.
             let badge = bounds("session-status-badge");
-            let lane = bounds("session-status-lane");
             let text = bounds("session-status-text");
-            for (name, b) in [("badge", badge), ("lane", lane), ("text", text)] {
+            let mut parts = vec![("badge", badge), ("text", text)];
+            if status.is_some() {
+                parts.push(("lane", bounds("session-status-lane")));
+            }
+            for (name, b) in parts {
                 assert!((center(title) - center(b)).abs() <= px(0.51),
                     "{name} not centered: width={width}, font={font_size}, status={status:?}: title={title:?}, element={b:?}");
             }
@@ -6958,6 +7025,72 @@ mod tests {
             assert!(cx.debug_bounds("session-current-badge").is_none());
             assert!(badge.origin.x + badge.size.width <= px(width));
             assert!(title.origin.x + title.size.width <= badge.origin.x);
+        }
+    }
+
+    /// Holding ⌘ shows the row's number without moving anything: not the row's
+    /// height, not its lines, not the state at the row's edge.
+    #[gpui::test]
+    fn holding_the_shortcut_key_moves_nothing_in_a_session_row(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(Theme::for_id(crate::theme::ThemeId::Orbit)));
+        let app = cx.update(|cx| cx.new(OrbitApp::new));
+        let test_cx = cx;
+        let session = SessionInfo {
+            path: "/tmp/project/row.jsonl".into(),
+            id: "shortcut".into(),
+            cwd: "/tmp/project".into(),
+            title: "A long session title that should truncate in narrow rows".into(),
+            first_message: String::new(),
+            modified: std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+        };
+        for (header, status, font_size) in [
+            (None, Some(SessionStatus::Running), 14.),
+            (None, None, 18.),
+            (Some(session.cwd.clone()), None, 14.),
+            (Some(session.cwd.clone()), Some(SessionStatus::Failed), 18.),
+        ] {
+            let mut theme = Theme::for_id(crate::theme::ThemeId::Orbit);
+            theme.ui.ui_font_size = font_size;
+            let mut places = |shortcuts: bool| {
+                let cx = test_cx.add_empty_window();
+                let probe = cx.update(|_, cx| {
+                    cx.new(|_| SessionRowProbe {
+                        shortcuts,
+                        app: app.clone(),
+                        session: session.clone(),
+                        status,
+                        active: false,
+                        show_updated: true,
+                        header: header.clone(),
+                        computer: None,
+                        theme,
+                    })
+                });
+                cx.draw(
+                    point(px(0.), px(0.)),
+                    gpui::size(px(260.), px(160.)),
+                    |_, _| probe.clone().into_element(),
+                );
+                let card = cx.debug_bounds("session-row-card").expect("the row");
+                if let Some(key) = cx.debug_bounds("session-shortcut-1") {
+                    let title = cx.debug_bounds("session-title").expect("the title");
+                    assert!(title.right() <= key.left(), "the title gives way");
+                    assert!(key.right() <= card.right());
+                    assert!(
+                        (key.center().y - title.center().y).abs() <= px(0.51),
+                        "the keys sit on the title's line: {key:?} {title:?}"
+                    );
+                    assert!(key.top() >= card.top() && key.bottom() <= card.bottom());
+                }
+                assert_eq!(cx.debug_bounds("session-shortcut-1").is_some(), shortcuts);
+                (
+                    card,
+                    cx.debug_bounds("session-title").map(|title| title.origin),
+                    cx.debug_bounds("session-status-badge"),
+                    cx.debug_bounds("session-location"),
+                )
+            };
+            assert_eq!(places(false), places(true), "{header:?} {status:?} {font_size}");
         }
     }
 
@@ -6997,6 +7130,7 @@ mod tests {
                     show_updated: true,
                     header: header.clone(),
                     computer: None,
+                    shortcuts: false,
                     theme,
                 })
             });
@@ -7079,6 +7213,7 @@ mod tests {
                     show_updated: true,
                     header: Some(PathBuf::from("/tmp/project")),
                     computer: computer.clone(),
+                    shortcuts: false,
                     theme,
                 })
             });
@@ -7125,7 +7260,7 @@ mod tests {
                             .left(origin.x)
                             .top(origin.y)
                             .size(px(0.))
-                            .child(anchored_menu(
+                            .child(anchored_hover_card(
                                 Anchor::TopLeft,
                                 point(tooltip::offset_x(&self.theme), px(0.)),
                                 card,
@@ -7198,6 +7333,7 @@ mod tests {
                     show_updated: false,
                     header: None,
                     computer: None,
+                    shortcuts: false,
                     theme,
                 }
             })

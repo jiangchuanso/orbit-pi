@@ -52,7 +52,9 @@ pub struct SessionInfo {
 
 /// The default pi session store.
 pub fn sessions_dir() -> PathBuf {
-    sessions_dir_from(std::env::var_os("PI_CODING_AGENT_SESSION_DIR").as_deref())
+    // Tests stay in their scratch home whatever the developer's shell sets.
+    let dir = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|_| !cfg!(test));
+    sessions_dir_from(dir.as_deref())
 }
 
 fn sessions_dir_from(dir: Option<&std::ffi::OsStr>) -> PathBuf {
@@ -307,7 +309,7 @@ impl SessionWatcher {
     }
 }
 
-fn read_session(path: &Path) -> Option<SessionInfo> {
+pub(crate) fn read_session(path: &Path) -> Option<SessionInfo> {
     // A scan revisits every file on startup, every watcher reload, and every
     // turn settle. Sessions that have not changed since the last scan are the
     // common case (a store can hold hundreds of MB across dozens of files), so
@@ -719,6 +721,18 @@ pub(crate) fn timestamp_millis(value: Option<&Value>) -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
+/// The session file `path` was forked, cloned or continued from, as its
+/// header records it.
+pub fn parent_session(path: &Path) -> Option<PathBuf> {
+    let mut line = String::new();
+    BufReader::new(fs::File::open(path).ok()?)
+        .read_line(&mut line)
+        .ok()?;
+    let header: Value = serde_json::from_str(line.trim()).ok()?;
+    let parent = header.get("parentSession")?.as_str()?;
+    (!parent.is_empty()).then(|| PathBuf::from(parent))
+}
+
 /// Build a `get_messages`-shaped payload (`{"messages":[…]}`) from a session
 /// file's message entries. Lets the transcript render an old session straight
 /// from disk — before pi has booted and answered `switch_session` — so
@@ -754,7 +768,7 @@ pub(crate) fn cap_chars(text: &str, max: usize) -> String {
 }
 
 /// Extract the first text block from a user message's content, as one line.
-fn first_user_text(message: &Value) -> String {
+pub(crate) fn first_user_text(message: &Value) -> String {
     let content = &message["content"];
     let text = match content {
         Value::String(s) => s.clone(),
@@ -774,10 +788,12 @@ fn first_user_text(message: &Value) -> String {
 /// pi expands a `/skill:name` invocation into the whole skill file wrapped in
 /// `<skill name="…" location="…">…</skill>`, followed by what the user typed.
 /// A 110-character preview of that is only the opening tag and a path, so it
-/// is reduced to the same `/skill:name …` form the transcript shows. Any other
+/// is reduced to the same `/skill:name …` form the transcript shows. A prompt
+/// that carries review comments is reduced to what the person wrote. Any other
 /// text is returned unchanged.
 pub(crate) fn readable_prompt(text: &str) -> String {
-    crate::transcript::readable_skill_prompt(text).unwrap_or_else(|| text.to_string())
+    crate::transcript::readable_skill_prompt(text)
+        .unwrap_or_else(|| crate::review_comments::format::preview(text).into_owned())
 }
 
 /// Basename of a workspace path, used as a group label in the sidebar.
@@ -867,16 +883,23 @@ mod tests {
     fn session_dir_exists_on_dev_machine() {
         // On a machine that runs pi the store exists; a clean CI machine has
         // none — that is not a failure, so skip the assertion.
-        if !sessions_dir().exists() {
-            eprintln!("skipping: no pi session store at {:?}", sessions_dir());
+        let store = real_session_store();
+        if !store.exists() {
+            eprintln!("skipping: no pi session store at {store:?}");
             return;
         }
-        assert!(sessions_dir().is_dir());
+        assert!(store.is_dir());
+    }
+
+    /// The developer's own store, for the ground-truth checks that only read
+    /// it. [`sessions_dir`] is a scratch folder in tests.
+    fn real_session_store() -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".pi/agent/sessions")
     }
 
     #[test]
     fn load_sessions_returns_real_sessions() {
-        let sessions = load_sessions();
+        let sessions = load_sessions_in(&real_session_store());
         if sessions.is_empty() {
             eprintln!("skipping: empty pi session store");
             return;
@@ -975,6 +998,31 @@ mod tests {
             readable_prompt("<div>markup</div> fix"),
             "<div>markup</div> fix"
         );
+    }
+
+    #[test]
+    fn read_session_previews_what_the_person_wrote_in_a_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = serde_json::json!({"type": "session", "id": "s1", "cwd": "/tmp"});
+        let reply = [crate::review_comments::Block::Reply {
+            thread: "r3f9aa1".into(),
+            body: "Still flickers.\nOn a slow resize.".into(),
+        }];
+        for (typed, shown) in [
+            ("Fix these.", "Fix these."),
+            ("", "Still flickers. On a slow resize."),
+        ] {
+            let text = crate::review_comments::format::fold(typed, &reply);
+            let message = serde_json::json!({
+                "type": "message",
+                "message": {"role": "user", "content": text}
+            });
+            let path = dir.path().join(format!("{}.jsonl", typed.len()));
+            fs::write(&path, format!("{header}\n{message}\n")).unwrap();
+            let info = read_session(&path).unwrap();
+            assert_eq!(info.title, shown);
+            assert_eq!(info.first_message, shown);
+        }
     }
 
     #[test]
@@ -1213,6 +1261,8 @@ mod tests {
         assert_eq!(header["cwd"], "/tmp/ws");
         assert_ne!(header["id"], "original", "id must be regenerated");
         assert_eq!(header["parentSession"], source.to_string_lossy().as_ref());
+        assert_eq!(parent_session(&copy).as_deref(), Some(source.as_path()));
+        assert_eq!(parent_session(&source), None);
 
         // pi's own discovery must see the copy as an independent session with
         // the same content.

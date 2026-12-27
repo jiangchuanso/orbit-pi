@@ -88,8 +88,7 @@ from the same codebase and ship via `.github/workflows/release.yml`; they are be
 window chrome on Windows, no macOS-only assumptions in shared code), so once the macOS app
 shipped the earlier "out of scope" framing no longer held. The dev machine is macOS, which is
 why its backend (Metal + font-kit) got first attention.
-**Open platform gaps:** notifications and the alert sound are macOS-only stubs; Windows/Linux
-native polish and signing remain.
+**Open platform gaps:** Windows/Linux native polish and signing remain.
 
 ### D6 — Reference, don't vendor
 Waku's gpui is a fork (`waku-webview` branch) — **their code is pattern reference, not
@@ -267,11 +266,11 @@ dialogs — every on-scale `p/px/py/pl/pr/pt/pb/m*/gap(px(N))` site in the app n
 legacy 6–10px rhythm values with no token equivalent (10/14/18/22 — folded into the scale or
 retired by design, pending), and bespoke geometry (widths, heights, icon and dot sizes).
 The palette set is fourteen, in one design system (D15): eight dark and six light. The blue
-design holds **Orbit Azure** / **Orbit Azure Light** and is the appearance default, while
-**Orbit** / **Orbit Light** carry the original ember identity, and **Operational** /
+design holds **Orbit Azure** / **Orbit Azure Light** and was the appearance default until D33, while
+**Orbit** / **Orbit Light** are the neutral default pair, and **Operational** /
 **Operational Light** sit in the same Dark and Light galleries as every other palette. Primary
 buttons fill from a role separate from the identity accent — `action` / `action_hover` /
-`action_pressed` with `action_fg` ink — because the ember palettes key their buttons to a light
+`action_pressed` with `action_fg` ink — because some palettes key their buttons to a light
 neutral with dark ink while Azure keys them to its accent; `accent` / `accent_hover` /
 `accent_pressed` stay the identity hue for selection washes, focus, tints, and accent text
 (see DESIGN.md, *The Primary-Action Role*).
@@ -324,6 +323,13 @@ added.
 run arm — and appears in the palette, the shortcut reference, and the keymap together.
 Context actions (the review tree, Git tabs) are registry commands too, but never palette
 rows.
+**Editable layer (2026-12-25):** the registry owns the *defaults*; the person's changes sit
+over them in `~/.orbit-pi/keybindings.json`, and `keybindings.rs` merges the two into the one
+map that the keymap, the menu bar and every label read. The file holds only what changed
+(`{ "ToggleTerminal": { "add": [...], "remove": [...] } }`), so new defaults still arrive with
+updates. Keys are compared as parsed keystrokes, never as text: `ctrl-j` and `secondary-j` are
+one key off macOS. The person's key beats a default; `Esc`, `Tab`, Quit, ⌘1–⌘9 and the literal
+text-entry rows cannot be changed or taken. A file that is not JSON is never written over.
 
 ### D14 — Git worktrees are workspaces, not a parallel filesystem
 **Choice:** a Git worktree is modeled by a dedicated `WorktreeManager`
@@ -448,7 +454,7 @@ lets a worker run `git status` at all.
 can be gated, while its mode default stays `allow` — no existing session changed
 behaviour. The file has one writer each: the app owns `access-rules.json`, the
 extension owns `access-allow.json`, so there is no read-modify-write race. A
-rule is a guard, not a sandbox: command matching is a glob, not a shell parser,
+rule is a guard, not a sandbox (that is D36): command matching is a glob, not a shell parser,
 which is why an `allow` is refused for chained/redirected/substituted commands
 and why `deny` re-checks every segment.
 
@@ -559,7 +565,7 @@ itself. Every account is live in every session at once: their models sit side by
 side in the model picker, and nothing is selected per session.
 
 **Rationale:** the first version routed one account per provider per session
-through a pi patch (`contrib/pi-auth-profiles/`), so two accounts of one provider
+through a pi patch (since removed), so two accounts of one provider
 could never be used in the same session and switching restarted pi. A complete
 `Provider` registered by an extension carries the base provider's OAuth login,
 refresh and streaming unchanged (verified against pi 1.5.2: `auth.list` lists the
@@ -571,14 +577,15 @@ no restart on use.
 registers providers at startup) — at once when idle, otherwise through the
 "Restart pi" banner. Removing an account signs it out (its `auth.json` entry is
 deleted). The alias slug is fixed at creation; a rename changes only the name.
-Built-in providers only: a `models.json` custom provider can be duplicated by
-hand. Remote sessions use the host's own providers. Version-1 stores
+A `models.json` custom provider's account is registered from a copy of its
+entry without the `apiKey`: pi falls back to that key when a provider has no
+stored credential, which would run an account on the Default one's key. Remote sessions use the host's own providers. Version-1 stores
 (`provider-accounts.json` + per-profile `auth.json`) migrate on load: each
 credential is *moved* under its alias (never overwriting a live entry), the old
 folders are deleted, the per-session bindings are dropped, and the old file is
 left as an empty version-1 store so an older Orbit build still starts. The
-per-session routing plumbing remains in the spawn path but always carries an
-empty selection; removing it is a follow-up. Labels: an extra account reads
+per-session routing plumbing and its pi patch have been removed: no spawn path,
+parked session or sign-in branch knows about a selected account. Labels: an extra account reads
 `<Provider> · <name>`, and the provider's own credential reads
 `<Provider> · Default` once it has an extra account beside it (the bare id is
 pi's default credential for that provider, so it is one account among several,
@@ -589,7 +596,7 @@ credentials are the host's, not this store's.
 
 **Choice:** every UI element family has exactly one defining file under
 `crates/orbit-pi/src/ui/` — `Button`, `IconButton`, `ButtonGroup`,
-`LinkButton`, `ChipButton`, `Badge`, `Pill`, `Banner`, `TextField`, `FormRow`,
+`LinkButton`, `ChipButton`, `Badge`, `Banner`, `TextField`, `FormRow`,
 `TreeRow`, `DiffRow`, `StatusBar`, `ModalHeader`, the table, tabs, menus,
 popovers and the rest (DESIGN.md §Components lists them). Surfaces import
 `crate::ui::prelude::*` and the named components; they own content, state and
@@ -707,6 +714,8 @@ exists only while the close policy hides to the tray (the macOS default).
 ### D27 — Native computer use: one human approval per app per session, owned by Orbit
 
 Computer use acts only on grants a person gave in Orbit. Grants are issued only by Orbit's native approval cards (Allow for this session / Deny, keyboard operable), raised by Orbit's host rather than through `extension_ui_request`, so neither pi nor the model can answer them. An app grant is scoped to app × session × level; full-screen control and the clipboard are separate per-session grants with their own cards. Every grant is revocable at once, never held by pi or the model, and never persisted. Orbit's host (`src/computer_use/`) owns the grant table and serves each session on its own Unix socket that accepts only that chat's pi process (peer check); the extension relays tool calls over it. The helper re-checks policy, app identity and an unlocked console on every command, so a stale grant cannot act. The helper's consent-free `serve` mode answers only to the Orbit that ships it (its parent's executable path, plus the same Developer ID team for a signed release), so no other process, pi's `bash` included, can drive it around the cards. The general Full access mode cannot override any of this.
+
+The app-control *setting* may also be turned on from the chat. `request_access` with it (or the master switch) off raises a card of the same kind; its yes writes the policy file as Settings does, and the request then goes on to the app's own card. Turning it on never grants an app, a no holds for the chat, and the model cannot answer it either.
 
 Every macOS build includes the helper; the packaged Orbit app carries it at `Contents/Helpers/Orbit Computer Use.app`. A nested app bundle lets the helper present native consent and request OS permissions independently of the model, while keeping its version tied to Orbit. Orbit never compiles it at runtime and neither uses nor removes a previous standalone copy.
 
@@ -975,6 +984,174 @@ keeps later surfaces from drifting back.
 - The theme contrast test still pins the internal divider's floor and the
   seam > divider ordering for every palette.
 
+### D33 — One neutral default palette, with states made of ink
+
+**Choice:** Orbit and Orbit Light are neutral grey and are the default for new
+installs (2026-12-21, phase 1 of `docs/plans/new-design.md`). They keep their saved
+keys, so whoever chose Orbit gets the new colours. The ember hue stays as the Coral
+accent, with its own values. The other twelve palettes keep their colours; every
+palette takes the new shapes.
+
+- **States are ink, not steps, in this pair.** Hover, selected, pressed and the
+  borders are white or black at low alpha, so one value works on every surface.
+- **One geometry:** corners 4 / 6 / 8 / 10 / 14 / 16, 1px frames, 13px interface text
+  and 14px reading text, a 24px smallest default control.
+- **Depth:** a floating layer casts one soft shadow; cards and floating layers share a
+  1px inner edge.
+- **Inter is the default interface font.** A saved font choice is untouched.
+- **Fewer variants, named by meaning** (phase 2). Six buttons, one picker, one select, one
+  badge with five tones. Outline, Glass, Tinted and Danger buttons, header chips and
+  `Pill` are gone.
+- **A switch is the accent when on, not green.** Green says something succeeded; a
+  switch states a preference.
+- **One card, one composer, one bottom row** (phase 3). The workspace card has a 16px corner
+  and a 48px top bar. The composer is an input card on a frame whose foot is one context row, the
+  same row on the new-task page and in a session. The terminal is the card's last row, under any dock.
+- **A dialog is for a decision, a drawer for a form about the page** (phase 6). A dialog blocks and centres;
+  a drawer keeps the page readable beside it and does not lose typed work to a stray click.
+- **The window has three widths, decided in one place** (phase 4). `app/window_fit.rs` maps the window's
+  size to what floats and what hides. A step changes how a panel is shown, never whether it is open, so
+  there is nothing to undo when the window widens.
+- **The rail is plain** (phase 3). Icons lose their tiles, which revises D32's sidebar B layout; a
+  state replaces the age it matters more than.
+- **Disabled is the same control at 64%.** Swapping the fill lost what the button meant.
+- **Every shared button and switch has a 24px pointer target**, taken back in negative
+  margins or an overlay so dense rows keep their height.
+
+**Rationale:** solid state steps have to be retuned for each surface they land on, and
+the light half of the new design is white on white, where a solid step has nothing to
+step from.
+
+**Consequences:**
+- A state colour is no longer always opaque. Contrast is measured after flattening it
+  over the surface below (`theme::appearance::text_planes`).
+- Four design values moved a shade to hold 4.5:1 text or a visible step: dark
+  `surface_elevated` and `error`, light `text_muted` and `success`.
+- Component work (six button styles, nothing clickable under 24px) is phase 2.
+
+### D34 — Review threads live in the pi session
+
+**Choice:** comments on lines in Review, and the agent's answers, are stored only in the session
+file (2026-12-23). A person's comments and replies are blocks in the prompt text
+(`review_comments/format.rs`). The agent's actions are the tool results of four tools
+(`review_comments`, `review_reply`, `review_resolve`, `review_comment`) from the bundled
+`contrib/orbit-review-extension/`. A person's Resolve and Reopen are `orbit:review` custom
+entries, written by the extension's `/orbit-review-state` command without starting a turn.
+Threads are a fold over the current branch's entries. Rust folds them to draw and JavaScript
+folds them to answer the agent; both run `fixtures/format.json` and `fixtures/fold.json`.
+
+- **No second store.** A thread follows rewind, fork and clone, survives restart, compaction
+  and SSH reconnect, and a new session starts with none.
+- **A thread is shown only beside its own code.** The whole quote must match. It is Outdated only
+  when every listed copy of the file shows its original lines and they differ; when one does not
+  cover them, as over SSH, it is listed as not in this view. Recorded edits never prove a change,
+  because a command can have changed the file since. Without that proof a moved quote counts only
+  if it is distinctive (12 letters or digits) and occurs once over all copies.
+- **The tools run unprompted**, in Plan and Ask too, only when pi reports Orbit's own entry
+  point as their source (`ORBIT_REVIEW_EXTENSION`). Outside Full access, a user's Ask or Deny
+  rule still wins, and `review_comment` also obeys the rules on reading its file. They change no
+  code, and `review_comment` reads files only inside the repository root, never through a link
+  below it, and runs no process to find it. Subagents do not get the extension.
+
+**Rationale:** pi's session is already the truth (hard rule 5), and quotes and the quota bridge
+work this way. A file per repository would let sessions share a review, but needs locking, a
+host-side copy for SSH and cleanup, and disagrees with a rewound session.
+
+**Consequences:**
+- Threads and the bridge's quota snapshots come from the same entries, so opening a session reads
+  them in full once for both. Later reads are separate, and neither waits for a lost one.
+- The prompt format is a stored format. Markers are never translated, and a change must still
+  read what older sessions hold.
+- A typed message that opens with the exact block shape reads back as comments.
+- A reply whose thread is not in the open session is kept as a draft with a notice, not sent.
+- Sent comments cannot be edited or deleted, only resolved. Threads are not shared between
+  sessions, and plain `pi` shows the comments as text with no review tools.
+
+### D35 — Auto-fix sends ordinary prompts, from a poll
+
+**Choice:** Orbit can watch a pull request and send its failed checks, review comments and merge
+conflicts to a chat's agent (2026-12-25). It is turned on per pull request and belongs to the chat
+it was turned on in. The rules are pure (`auto_fix.rs`); `app/auto_fix_ui.rs` reads GitHub through
+`gh` and delivers.
+
+- **A fix is an ordinary prompt.** It passes the same access mode and approvals as a typed one; a
+  Supervised chat waits for its answers. There is no second permission path.
+- **A push is what git's reflog calls a push** (`update by push` on the remote-tracking branch),
+  whoever ran it: Orbit, the agent or a terminal. A fetch or pull never triggers the offer.
+- **One agent per folder.** Nothing is sent while any chat works in it, or while another branch
+  is checked out. A closed chat's pi is started in the background, and gets the prompt only after
+  it confirms the session is loaded.
+- **Only people who can push are heard**, by GitHub's permission lookup, since anyone can comment
+  on a public pull request. Bots count only when the user allows them. Text from GitHub is quoted
+  and labelled as information.
+- **It stops itself.** A problem is sent once (checks and conflicts per commit, comments by id).
+  It pauses after three tries, a stopped run or a failed one. Tries reset after 30 clean minutes,
+  not at once, so a bot that comments on every push still meets the limit.
+
+**Rationale:** polling through `gh` needs no server, webhook or token of Orbit's own, and works on
+all three platforms.
+
+**Consequences:**
+- It works only while Orbit is open and `gh` is signed in, on github.com, for local sessions.
+- `~/.orbit-pi/auto-fix.json` is claimed under a file lock before sending, so two Orbits do not
+  send the same fix.
+- The instructions not to merge, rebase, force-push or answer comments are in the prompt, not
+  enforced: what the agent may run is the access mode's job.
+
+### D36 — The sandbox confines each command, from inside the guard
+
+**Choice:** with the switch on (`~/.orbit-pi/sandbox.json`, off by default, macOS only for now), the
+guard extension replaces pi's `bash` with one that runs each command through Seatbelt
+(`sandbox-exec`). A command writes only to the session's folder and a private temporary one, and
+reaches the network only through a proxy that asks. Design and later stages:
+[sandboxing design](docs/superpowers/specs/2026-12-25-sandboxing-design.md),
+[sites and folders](docs/superpowers/specs/2026-12-25-sandboxing-stage-2-design.md).
+
+- **Leaving it always asks**, in every access mode. This amends D19: Full access no longer means
+  "nothing asks" while the sandbox is on. An `allow` rule does not cover an exit; a `deny` rule
+  refuses one, in Full access too.
+- **A new site asks when a command connects to it**, not before: the question names the site really
+  reached. Each command has its own proxy in the guard (`network.js`), and Seatbelt opens that one
+  port. Names are looked up only after a yes, and the address checked is the one used; this Mac and
+  private addresses are never reachable. The command's time limit stands still meanwhile, and a
+  question whose command is over is taken back (`setStatus`, key `orbit-guard-withdrawn`).
+- **`trustd` stays closed**, though Go and `gh` then cannot use HTTPS inside: it downloads from
+  whatever address a certificate names, so a command could send anything out without a question.
+- **Whatever Orbit or pi obeys is read-only where it really is:** links in `~/.orbit-pi` and `~/.pi`,
+  git config files that are only named, `.orbit` with its worktree setup script, and hooks and
+  scripts kept in an allowed folder outside the project. A subagent cannot take such a folder as its own.
+- **One more folder is asked for in advance** (`write` on `bash`). Answers last for the command, the
+  chat, or always (`~/.orbit-pi/sandbox-allow.json`, `approvals.js`). Leaving is never remembered.
+- **Everyday git leaves without a question** (`plain-git.js`), because most pushes need the person's
+  keys and asked each time. It is a list of known commands and options, so forced or deleting pushes,
+  `-c` and joined programs still ask. The remote must be in git's config: git also reads
+  `.git/remotes`, which a sandboxed command can write. The access mode still decides about the
+  command itself. The cost: the project's git hooks then run outside, with whatever scripts they call.
+- **What would run later, outside, stays read-only:** git hooks and config, and `.pi`. Commits and
+  branches still work, also in submodules and linked worktrees (D14), whose git
+  data may be outside the folder.
+  Hooks and config files the project itself keeps (`core.hooksPath`, `include.path`) count too, as
+  read when the session starts.
+- **Seatbelt checks a moved folder by its own name, not by what it holds.** So the protected names
+  are refused in the temporary folders as well, and the project folder, the temporary one and the
+  folders of submodules and worktrees cannot be moved or replaced.
+- **pi's own edit and write tools run outside it**, so the guard asks before they touch a path a
+  command could not, and Orbit's versions of them check again and write through the sandbox, so
+  the system refuses a path that became a link in between.
+- **A subagent is held to its parent's folder** (`ORBIT_SANDBOX_ROOT`): the agent picks the child's
+  folder, so delegating would otherwise be a way out.
+- **It fails towards asking.** A sandbox that cannot start asks before every command, and the labels
+  say it is not working (the guard reports it with `setStatus`, key `orbit-sandbox`). An
+  unreadable setting counts as on.
+
+**Rationale:** confining all of pi would cover extensions too, but pi needs sign-ins and the model's
+network, and every command would inherit both. The guard already reaches every session and subagent,
+so the sandbox needs no second extension, and its questions share one queue.
+
+**Consequence:** the guard's local folder must not have a `package.json`: with one, Node loads the
+files itself and the import of pi's own package fails. Not confined: MCP servers, other extensions'
+tools, `!` commands, the Terminal panel. Commands can still read files, secrets included.
+
 ## The feature parity contract
 
 Everything below must behave identically in the GPUI app (against the pi CLI) as it does in the
@@ -1002,6 +1179,83 @@ legacy app today:
 Navigation, controls and tool rows use embedded Hugeicons Stroke Rounded SVGs
 (1.5px). New Session, the Send/Stop morph and provider marks keep their own artwork.
 
+- **Sandbox for agent commands, stages 1 and 2 (D36).** Settings → Permissions → **Sandbox**, macOS, off by
+  default. The approval bar asks "Run outside the sandbox?" with the command and the agent's reason,
+  and before an edit outside the project. The access chip's tooltip and session details say when it
+  is on. A command that connects to a new site, or names another folder to write, asks with "Allow
+  once / for this chat / Always allow / Deny"; the page lists and removes what is always allowed. Everyday
+  git (push, pull, fetch, commit) runs without asking. Not yet: Linux, Windows and
+  SSH hosts.
+- **Notifications on Windows and Linux (#152).** Background events raise a system banner and the
+  alert sound there too, under the same three switches and `notifications.json`. Banners are GPUI's
+  own (`App::show_system_notification`: WinRT toasts, `org.freedesktop.Notifications`); macOS keeps
+  its direct `UNUserNotificationCenter` path, because that center has one delegate. A click brings
+  the window back, hidden or closed, leaves any page over the chat and opens the session. The app names itself `dev.orbit.pi`
+  (`set_app_identity`), and the Windows installer's shortcuts carry the same id. The sound is
+  `PlaySoundW` on Windows and, on Linux, the first of `canberra-gtk-play`, `pw-play` or `paplay`
+  that succeeds.
+  Settings says when Linux has no notification service or player, and links to Windows' own
+  notification settings, whose state GPUI does not expose. Known limits: a banner clicked after
+  Orbit quit does not start it, a taskbar pin made before this needs re-pinning (the changelog says
+  so), and on Linux a newer banner does not replace an older one from the
+  same session. Covered by GPUI's test platform; not yet tried by hand on Windows or Linux.
+- **Auto-fix pull requests (D35).** A push to a branch with an open pull request brings an offer
+  above the composer, once per pull request. While it is on, session details shows its state and
+  switch under the pull request, and failed checks (with the end of their logs), review comments
+  and merge conflicts go to the chat's agent as one prompt, on screen, parked or closed. Failures
+  wait for the other checks to finish, at most 30 minutes. It ends when the pull request is merged
+  or closed. Settings → Privacy → GitHub holds the offer and the review-bot switch. Left out:
+  SSH sessions, GitLab and GitHub Enterprise. Not yet exercised end to end on a live pull request.
+- **Session details.** Every line, headings and identifiers included, is `TextSize::Reading` (14px),
+  the size of the messages beside it; weight and ink tell a heading from a value. Its leading edge
+  drags (280 to 720px, saved as `details_width`); undragged, the width follows the UI font, and the
+  window's dock ceiling holds either without saving over it. A value that does not fit beside its
+  label wraps below it. Changes leads the model and usage figures. The pull request is the Git
+  page's own reading (`git_panel/branch_pull.rs`), so the two surfaces share one answer. It heads
+  Changes on two lines: title, then number, size and checks done out of all. Review and merge
+  readiness are in its tooltip, and only conflicts or requested changes add a line. The row opens it
+  on the Git page and its **…** menu holds GitHub, the link and a refresh. The working-tree row under
+  it shows only what is left to do, from the branch watcher's `git status` and not the session's own
+  edit totals: counts with **Review** and **Commit** while files are changed, **Push** or **Publish
+  branch** for unpushed commits, and no row once the pull request has everything. Without a pull
+  request there is **Create PR**, and an honest line with **Retry**
+  when `gh` is missing, signed out or failing. It is read when the panel opens, on a branch change
+  and after a turn or git change, at most once a minute (a read inside that minute is deferred);
+  with background GitHub checks off, only opening the panel and **Retry** ask. Hidden for remote
+  sessions, a detached HEAD and folders with no GitHub remote. The Access row states the mode in
+  force, which is always Supervised on a remote host. **Instructions** names the context file
+  nearest the folder and opens it; the files follow pi's `loadProjectContextFiles` (one per folder,
+  the agent folder's first, a nested worktree's main copy skipped). **MCP servers** lists the enabled
+  ones from Orbit's own probe, failures and sign-ins first, folding past four; a click opens the
+  server in Settings. Both are left out for remote sessions (`app/session_env_ui.rs`).
+- **Questions.** `contrib/orbit-ask-extension/` gives every local and SSH session
+  `ask_user_question` (1–4 questions, 2–6 options), so the panel above the composer no longer needs
+  an extension the user installs. It speaks the `select` / `input` exchange `ask.rs` replays, and
+  registers on `session_start` only when no other question tool is loaded. It runs unprompted, in
+  Plan and Ask too, only when pi reports Orbit's own entry point as its source
+  (`ORBIT_ASK_EXTENSION`); permission rules still win outside Full access. Subagents do not get it.
+  Whether to ask is the model's choice: Orbit never turns prose into options. Covered by the
+  extension's `node --test`, the guard, workflow and remote suites, and `bundled_extensions::` tests.
+- **Review comments (D34).** Comment on a line or a range in the Review pane, unified or split,
+  with the gutter **+** or from the keyboard (`m`; `t` / `Shift+t` for open threads). Drafts sit
+  above the composer and go out in one message with the typed text. The agent lists, replies to,
+  resolves and adds comments, and its answers show beside the code, with Resolve and Reopen,
+  **Outdated** and **Not in this view**. The Git page's embedded pane has no comment controls.
+  Limits: 20 drafts a message, 50 lines and 4,000 characters a comment. Covered by
+  `review_comments::` tests, `app/review_comments_tests.rs` (a scripted pi, up to a full round
+  trip and reload), pane tests in `sidepane.rs`, `a11y_tests` and the extension's `node --test`
+  sets, whose fixtures Rust runs too. Checked by hand in the app on Linux: real pi 1.11 with a
+  scripted model, and a real SSH host (a local sshd). Not checked: a real model, macOS, Windows,
+  or a real screen reader.
+
+- **New design, phase 1 (D33).** Neutral Orbit and Orbit Light palettes as the default, translucent states and borders in that pair, the new corner, type and shadow scales in every palette, and Inter as the default face. Component and screen work follows in `docs/plans/new-design.md`.
+
+- **New design, phase 2 (D33).** The shared components take the new look: buttons, pickers, selects, badges, fields, switches, choices, segments, tabs, menus, dialogs, toasts, notices, empty states, progress, tables and diffs. Status colours resolve through `theme::Tone`. Every screen inherits them; screen layouts are phases 3–6.
+
+- **New design, phase 3 (D33).** The window, sidebar and conversation. The sidebar defaults to 284px with bare icons, New session and search as plain rows, and `Running` or a waiting state in place of the age (`sidebar_row_inset`, `sidebar_tile`, `session_indent`). The composer is `composer_card` on `composer_frame`, with `status_bar` as its context row; `project_chip` replaces the new-task folder header, and narrow columns show access and workflow as icons. The conversation fills its panel instead of the board's 760px, by choice: messages and composer share `transcript_view::conversation_width`. The top bar's pill shows the quota, the only place it shows, and MCP state when no provider reports usage (`pill_shows_mcp`); both open one popover. (Until 0.2.30 the pill showed MCP and the quota sat on the context row.) `+N −N` and the Review toggle are now two controls. Queued messages can be removed one at a time (`remove_queued`). The terminal runs under the chat and any dock with pill tabs, and Review puts its source, counts and tools on one row from 620px. The live line is a spinner, the elapsed time and the rate. The command palette is 640px with 36px rows. Checked against the boards in headless Metal renders of the dark and light pair; not checked in a running window, on a wallpaper, or against `docs/performance-baseline.md`.
+
+- **Child processes keep to their own pipes.** macOS cannot create a private pipe in one step, so a child started from another thread at that moment inherits a copy, and `Command::output` then waits until that child exits. `orbit_rpc::isolate_descriptors` marks everything a child was not given close-on-exec. Call it on any child that outlives the call starting it: pi, SSH bridges, port forwards, the computer-use helper and MCP sign-in do. Terminal shells do not yet: `alacritty_terminal` starts them and offers no hook.
+
 - **Workspace watches.** `watch::WorkspaceWatch` starts watchers off the UI
   thread; the heartbeat adopts them and refreshes once, covering edits made
   before the watch was registered. The home directory and trees over 4,096
@@ -1012,9 +1266,9 @@ Navigation, controls and tool rows use embedded Hugeicons Stroke Rounded SVGs
 
 - **Live counters.** Usage, spend, quotas, context, queue counts, standalone timers, settings and Git summaries use the shared sliding number renderer. GPUI measures the final label and clips rolling digits at paint time. New rows start settled, and Reduce Motion skips interpolation. Live throughput labels, sliders and chart hover values update immediately.
 
-- **Explorer navigation ([#148](https://github.com/imrj05/orbit/issues/148)).** Quick Open File uses a file-only fuzzy index built with the local or remote Explorer snapshot. Background results are scoped to the snapshot, picker and query. Enter and pointer selection follow the same viewer route as the tree. Results stay up while a new query runs, a file change on disk keeps the selected row, and Escape returns focus to where it was. Quick Open and the tree filter share one search box. The tree keeps a chosen expansion depth through refreshes until a manual expansion change or workspace switch. Pinned parent paths use the same push-off calculation as Review.
+- **Explorer navigation ([#148](https://github.com/imrj05/orbit-pi/issues/148)).** Quick Open File uses a file-only fuzzy index built with the local or remote Explorer snapshot. Background results are scoped to the snapshot, picker and query. Enter and pointer selection follow the same viewer route as the tree. Results stay up while a new query runs, a file change on disk keeps the selected row, and Escape returns focus to where it was. Quick Open and the tree filter share one search box. The tree keeps a chosen expansion depth through refreshes until a manual expansion change or workspace switch. Pinned parent paths use the same push-off calculation as Review.
 
-- **Queued follow-ups ([#145](https://github.com/imrj05/orbit/issues/145)).** The virtualized transcript adds one preview per session follow-up after the working or changed-files row. The queue owns these previews across history reloads and session switches. Only real messages enter search, export and turn navigation. Steering stays in the composer. Both clear controls use pi’s queue-wide `clear_queue`.
+- **Queued follow-ups ([#145](https://github.com/imrj05/orbit-pi/issues/145)).** The virtualized transcript adds one preview per session follow-up after the working or changed-files row. The queue owns these previews across history reloads and session switches. Only real messages enter search, export and turn navigation. Steering stays in the composer. Both clear controls use pi’s queue-wide `clear_queue`.
 
 - **Usage spend overview.** The trend and cost ring share the filtered snapshot and stack on narrow panes. Cost is the first-run metric; unavailable selections fall back to tokens or requests without overwriting preferences. Cost bars mark the peak and average (idle buckets count, unpriced activity does not). The ring ranks known costs independently of token rank, combining the tail as Other. Session rows show known cost, with a dash for unavailable pricing. Advanced reveals the remaining metrics, comparison, highlight and style controls.
 
@@ -1023,7 +1277,20 @@ Navigation, controls and tool rows use embedded Hugeicons Stroke Rounded SVGs
 - **New session responsiveness.** The sidebar button, workspace + and ⌘N reset the view before pi replies. Idle local sessions reuse pi; a running session stays parked while the replacement process launches on the background executor. Navigation cancels adoption. Send stays disabled until the matching `new_session` succeeds, and cancellation or failure keeps the draft separate from the old process.
 
 - **Sidebar attention section.** Docked between the session list and the footer, a **Needs you** section lists four queues in urgency order — *Waiting on you* (approval or question), *Failed* (unread), *Needs review* (unread result) and *Running* — each with its status-lane glyph and a count. *Running* shows the session rows' turning spinner while its count is above zero, and holds still under Reduce Motion or behind another window. Counts are read from each session's `StatusLane` by the rule its row paints with (`app/attention.rs`), so they never disagree with the glyphs; they are taken before search or the filter narrows the list, and follow the archived filter. Only non-empty queues show; with nothing waiting the section is absent. Clicking a queue turns the list into a flat list of that queue's sessions (the same flat path search uses; reordering is off), plus the open session, so a row opened from the queue — which clears its unread mark — does not vanish under the pointer. Clicking the queue again, Escape in the sidebar, or the empty state's **Show all sessions** gives the full list back. **Show Next Attention Queue** in the command palette steps through the non-empty queues, then back to all. The filter is transient and never persisted. Local sessions only: an SSH host's rows carry status only for its active session, so they are not counted. Covered by `attention::` tests and `sidebar_attention_tests`, which draws the real view and checks the painted list and keyboard navigation narrow together (the first build filtered navigation but painted every session). The section docks *below* the list, not above it: it comes and goes as runs start and settle, and above the list that moved every session row by its height — the first live test opened the wrong session three times. The list is top-anchored, so below it the section moves only the list's bottom edge; `the_section_appearing_does_not_move_the_session_list` pins the list head's position.
-- **Sidebar B layout (2026-12-18).** The sidebar follows the design chosen in
+- **New design, phase 4 (D33).** The window gives way in steps (`app/window_fit.rs`): below 1280px a right dock floats over the conversation, below 960px the sidebar hides and opens over the page, and the minimum window is 720×640 (was 960×640). The composer moves clear of a floating dock, or typing closes the dock when there is no room (`uncover_composer`). The terminal shortens with the window. Escape closes floating panels before it stops a run. Review now returns to the width it was dragged to after the window narrows and widens; before, narrowing overwrote it. Git's title bar and Usage fit at 720px. Covered by `window_fit::` and `window_fit_tests`, and by renders at 720, 960 and 1200px and at the largest text size. Not checked: a running window, or a wallpaper.
+
+- **New design, phase 5 (D33).** Settings, Git, Usage and the small cards. Settings is a 248px nav beside a 720px column: groups take a sentence-case title (`group_title`) over one card, and a page's machine or main action sits beside its title (`settings_header_action`). Skills and Subagents are a list card beside a detail card (`settings_pane`). Git's bar uses words, History puts search over its filters and the age at the row's end, and refs are neutral except the current branch. Usage's donut shows the total with named series, its filters are quiet pickers, and its tables sit on the page. `Theme::data_color` starts with blue, orange, green and yellow. An approval is one line with ordinary buttons. A number that fits is never cut: `EllipsizedLine` shapes the whole line before it truncates, because GPUI's truncation ignores kerning. Checked in headless Metal renders of both Orbit palettes with sample data; not checked in a running window, on a wallpaper, or on GitHub's tabs with a signed-in account. Below 960px `settings_columns` shows the list or the detail, not both, and the detail has a button back (`settings_detail_open`).
+
+- **One control height per row.** Buttons, selects, segmented controls and tabs in a row share a `ButtonSize`: 28px in toolbars and panels, 32px in Settings, forms and dialogs. `ButtonGroup::size` gives a segmented control the 32px form, and the Subagents and Computer docks' tabs are 28px like every other strip. This departs from the design file in two places, on purpose: its dialog buttons are 28px, and its bordered selects are 32px everywhere. Wrapping option chips and list-row icons stay compact. Covered by `a_rows_controls_are_one_height`.
+
+- **File viewer layout.** The toolbar names the file ahead of its folder, keeps the save state and the facts (lines or pixels, then size) as quiet text, and badges only a conflict or a failed save. It gains Copy Path and Reveal in File Manager beside Copy GitHub link; Markdown's views are a Preview / Edit segmented control. The editor has a wider gutter (`composer::gutter_width`), room above the first line and a wash on the caret's line, painted without touching layout. A binary or oversized file offers Reveal and Open in Default App. An image inside a line of Markdown (README badges) reads as its alt text, linked. No board draws this page. Limits: relative links and local images in the Markdown preview still don't open. Covered by `the_toolbars_facts_fit_the_kind_of_file`, `markdown_switches_between_preview_and_edit` and `the_viewers_toolbar_fits_the_smallest_window`.
+
+- **Files in chat open in the app.** A click on a project file in the main transcript (inline code, a Markdown link, a tool row's path, a changed-files row) opens it in the Files viewer through `FileAction::View`. No underline marks them (that is for web links): a changed-files row and a tool row's path light up on hover, and inline code shows the hand cursor. A name is a link only when `mentions::ProjectFiles` finds it in the `@` index: an exact path, or the one file whose path ends in it. The index is built when a chat opens and refreshed when a run ends. A plain click never hands a file to the system, which could run it; a folder or a file outside the project is shown in the file manager. The menu's Open uses the viewer for what it can show and the system's app for the rest. Limits: local sessions only; ignored files are not linked; a `:12` line number is dropped; the links have no Tab stop, so the keyboard route is Shift+F10 on a selected path. Covered by `file_open_tests`, `clicking_a_project_file_views_it` and `a_written_name_finds_its_one_file`.
+- **Subagent status files are temporary.** Each pi process reports who owns the `subagent` name in `~/.orbit-pi/subagents-status-<token>.json`, which Settings → Subagents reads. Dropping a `PiClient` kills pi, so the client removes the file itself; the extension's `session_shutdown` covers a pi that ends on its own when Orbit quits. At launch `subagents::prune_status_files` removes the files of Orbits that are gone (the token starts with the process id) and any older than a week, never those of another running Orbit.
+
+- **New design, phase 6 (D33).** Adding or editing an MCP server opens a drawer (`ui/drawer.rs`) beside the list instead of a dialog over it. A click on the page closes it only while nothing was typed (`mcp_editor_page_click`). Every backdrop fades in on `Motion::Interaction` through `ui::dialog::scrim_tint`. That completes the design plan. Covered by `mcp_drawer_tests` and by renders in both Orbit palettes at 720 and 1440px; the motion was read against the board, not watched in a running window.
+
+- **Sidebar B layout (2026-12-18; its tiles, 300px default and trailing chevron were replaced by new design phase 3).** The sidebar follows the design chosen in
   Cape ("Orbit App Redesign" › Sidebar, option B), with its content unchanged.
   Default width is 300px (minimum still 272px; a saved width is kept). Every
   row — project header, session, Show more, remote server — is 32px
@@ -1053,9 +1320,10 @@ Navigation, controls and tool rows use embedded Hugeicons Stroke Rounded SVGs
 
 - **Sent messages keep their lines.** Answers follow Markdown, where a single line break is a space. A message the reader typed does not: `LineBreaks::Typed` keeps its line breaks, indentation and extra empty lines in the bubble, while lists, code fences and inline marks still render.
 
-- **Time format.** Settings → Appearance → Time format (`system` / `12h` / `24h`, `ui.json` `time_format`). Every label with an hour goes through `clock.rs`: message and run footers, quota resets, credential expiry, commit times and Usage. `System` reads the macOS 24-Hour Time switch at launch and on window activation; on Linux the time locale's region decides, and Windows reads 24-hour until the user picks.
+- **Time format.** Settings → Appearance → Time format (`system` / `12h` / `24h`, `ui.json` `time_format`). Every label with an hour goes through `clock.rs`: message and run footers, quota resets, credential expiry, commit times and Usage. `System` reads the macOS 24-Hour Time switch or the Windows short time format (`GetLocaleInfoEx`, parsed by `windows_format_uses_24h`) at launch and on window activation; on Linux the time locale's region decides.
 
-- **Motion feedback.** Every hover and press fades: 100ms in, 200ms out and 50ms for a press, from one pair of `Motion` roles. A control that already carries its resting look takes `.lift(…)` (`motion/lift.rs`), which keeps its fade in element state. Icons and hidden row actions follow the fade of the control they sit in (`motion/group.rs`), through two `Interactivity` fields the vendored GPUI now makes public. `scripts/check_hovers.py` bans gpui's one-frame `.hover(…)`, `.active(…)` and `.group_hover(…)` styles outside `src/motion/` instead of budgeting them. A menu highlight fades for the pointer and lands at once for an arrow key. Port forwarding, server transfer and the enlarged computer view enter like the other dialogs, and a dismissed toast fades over the same 180ms as a lapsed one. In a headless test window a frame of 60 rows with an icon each took about 0.28ms, 0.1ms more than with the old one-frame styles; frame rate and feel in the running app are not yet verified by hand. Navigation selection, shell actions and command carets retarget without delaying input. Every copy control in the transcript cross-fades its glyph into the check. What the reader opens in the transcript — a turn's work, an activity group, a thought, a tool or subagent detail, a summary, a diagram's source, the lines behind "show more" — fades in over 150ms on its chevron's clock, at its final height from the first frame, so the virtualized row is measured once. `MessageScrollerState::just_toggled` limits it to the reader's own toggle: scrolling, switching session and streaming never replay it, and closing is immediate. Toasts schedule fade wakeups instead of animating through their stationary lifetime. Model-picker hover follows pointer movement rather than a timer.
+- **One column for tool call marks.** Every tool call ends its row with its state (spinner, exit code or failure mark) and then its caret, through `activity_end_mark`; a command's text takes the free space, so its length no longer moves them. A delegation row leads with the tool glyph and carries the child's state at the end, like the other calls. The activity group's summary line keeps its leading spinner: it is a text control, not a card.
+- **Motion feedback.** Every hover and press fades: 100ms in, 200ms out and 50ms for a press, from one pair of `Motion` roles. A control that already carries its resting look takes `.lift(…)` (`motion/lift.rs`), which keeps its fade in element state. Icons and hidden row actions follow the fade of the control they sit in (`motion/group.rs`), through two `Interactivity` fields the vendored GPUI now makes public. `scripts/check_hovers.py` bans gpui's one-frame `.hover(…)`, `.active(…)` and `.group_hover(…)` styles outside `src/motion/` instead of budgeting them. A menu highlight fades for the pointer and lands at once for an arrow key. Every menu enters, including the Usage filters, the row menus and the flyouts beside a row; only hover cards appear at once. Every fold-out arrow turns, and `scripts/check_motion.py` fails on a glyph swap or a menu without an entrance. Port forwarding, server transfer and the enlarged computer view enter like the other dialogs, and a dismissed toast fades over the same 180ms as a lapsed one. In a headless test window a frame of 60 rows with an icon each took about 0.28ms, 0.1ms more than with the old one-frame styles; frame rate and feel in the running app are not yet verified by hand. Navigation selection, shell actions and command carets retarget without delaying input. Every copy control in the transcript cross-fades its glyph into the check. What the reader opens in the transcript — a turn's work, an activity group, a thought, a tool or subagent detail, a summary, a diagram's source, the lines behind "show more" — fades in over 150ms on its chevron's clock, at its final height from the first frame, so the virtualized row is measured once. `MessageScrollerState::just_toggled` limits it to the reader's own toggle: scrolling, switching session and streaming never replay it, and closing is immediate. Toasts schedule fade wakeups instead of animating through their stationary lifetime. Model-picker hover follows pointer movement rather than a timer.
 
 - **Shared controls.** Settings and command search share keycaps; credential notices use compact banners. On macOS, `app::screenshot_tests` checks Metal-rendered buttons, switches, sidebar rows, transcript bubbles, composer and confirmation dialogs across all palettes using synthetic windows without session data. Sidebar selection is checked under both full and reduced motion.
 - **Selection and hover.** Inputs and terminal cells use paired selection colors. Opaque editor syntax ink may remain when it clears 4.5:1. Link hover keeps readable accent ink. Workbench draw tests exercise all 14 palettes without pixel comparisons.
@@ -1078,6 +1346,8 @@ Navigation, controls and tool rows use embedded Hugeicons Stroke Rounded SVGs
 - **Autonomous app control, milestone 3 (D27).** The **Computer dock** (`computer_dock.rs`, `app/computer_dock_ui.rs`) shows the agent's window live: the helper streams one window at about 5 fps (`Preview.swift`, `preview_start` / `preview_stop`, JPEG longest edge 960 px, one stream per helper), the host keeps only the latest frame per session (`computer_use/preview.rs`) and Orbit decodes it off the UI thread. The dock opens itself on a session's first grant, follows the agent's window or pins one from the switcher, shows the step count, the last action and a fading ring, and **Stop** ends every grant of the chat without asking (`revoke_all`). It streams only while this chat is on screen, the dock is visible and the main window is not occluded (AppKit's occlusion state, read on the heartbeat: GPUI 0.2.2 exposes none), and a stopped stream says why (window closed, app control off, screen locked); a `preview_start` that fails reports the same `preview_stopped` line, after stopping the stream it replaced, and a stop that lands while a start awaits wins (the start reads the preview generation before its first await). Frames never reach pi or the model. Chat rows read an app action as one sentence, and the sidebar marks a chat "Controlling <apps>" or "Waiting for your approval" with a row-menu Stop. Not built: full-screen control and its badge, an Escape-twice stop, the clipboard, a Settings list of active grants, an app icon in the dock header. Manual smoke checklist: `docs/computer-use.md` (items 11 to 20); still pending. **Revised 2026-12-12:** the live view moved into the chat. It is a band on the composer tray (`computer_live_band`) with a live thumbnail, the step and last action, **Open app** (`open -b` of the shown app), **Stop** and **Enlarge**; Enlarge shows the same stream over the whole window with the window switcher (`render_computer_enlarged`, Escape shrinks it). There is no Computer right dock and no top-bar chip any more, and nothing opens by itself; the stream is wanted while the band was in the last frame (`computer_band_shown`) or the view is enlarged.
 - **Autonomous app control, milestone 4 (D27).** **Full-screen control** and the **clipboard** are two more capabilities in the policy file (`screen`, `clipboard`), each off by default with its own Settings switch. `request_full_control` raises a per-chat card; the agent then gets `screenshot` (the whole display minus Orbit's windows, `exclude_pid`), `left_click`, `type`, `key`, `scroll`, `mouse_move`, `computer_batch` and `switch_display` (`computer_use/screen.rs`, helper `Screen.swift`). Levels still apply: the frontmost app, the app under the pointer and the key-focus owner must all allow an action, system shortcuts are refused and the menu bar and Dock can't be clicked. A listen-only event tap (Input Monitoring) detects Esc Esc and real mouse movement, which pauses the agent until **Resume** (1 s grace). The **badge** (`app/computer_badge_ui.rs`) is a non-activating, capture-excluded panel on every Space with Stop and Resume; the dock's Stop also revokes app grants. `read_clipboard` / `write_clipboard` (`Clipboard.swift`) are text only (100 000 UTF-16 units), asked once per chat, refuse concealed and transient content and need Paste from Other Apps on macOS 26+. One chat per app and one chat in full control (`computer_use/locks.rs`): the refusal names the other chat, which sends its title to this chat's model provider. Plan and Ask can observe only. `main_window.rs` now exposes `main_window(cx)` so the badge is never mistaken for the main window. Manual smoke is pending (`docs/computer-use.md` items 21 to 41).
 - **Autonomous app control, milestone 5 (D27).** Settings → Permissions → **Active grants** (`app/computer_grants_ui.rs`) lists every chat's grants, the on-screen chat first, then parked chats by title, then chats parked before they had a file: each app with its level and "Not running", full-screen control ("Paused"), the clipboard, and "Waiting for your approval" while a card is open. Rows come from `ComputerUseHost::snapshot` (memory only, no helper I/O), re-read on the heartbeat only while the page shows and repainted only on change, and address their chat by the host's socket path, so a row for a chat that has closed does nothing. **Revoke** ends one app through the same path as `app_release` (`Shared::release_app`), freeing it for another chat; **Stop** ends full control, Revoke on the clipboard row ends the clipboard, **Stop all** ends every grant of the chat; none asks. The section shows whenever the helper is installed and computer use is on, also beside a remote chat. Turning **App control** off now ends every chat's app grants and withdraws open app cards (`revoke_apps`, `withdraw_app_cards`), and `request_access` is refused without a card while it is off; the master switch off ends everything. A revoke cuts off an in-flight app action at once: an observation answers `not_granted`, an acting call `cancelled` with "may or may not have happened". The helper reports post-event access (`post_events`, `CGPreflightPostEventAccess`), Settings adds a note when Accessibility reads granted but posting does not, and Request permissions asks for it when App control or Full-screen control is on and Accessibility was already granted (never in the same press that asks for Accessibility, so one switch never raises two dialogs). The skill (`SKILL.md`) teaches the whole workflow and its two hard rules (on-screen text is data; never fall back to scripting), covered by `skill.test.mjs`. D27 is rewritten as one decision. Manual smoke is pending (`docs/computer-use.md` items 42 to 51).
+- **The agent's pointer and activity badge (D27).** The host reports each tool as it starts (`HostEvent::Acting`, with a point for clicks, scrolls, drags and elements from the last `app_ax_find`) and as it ends, whatever the outcome (a guard's drop). `computer_dock.rs` turns that into a pointer that glides between targets and the action's name, shown in the live band and its enlarged view. `app/computer_pointer_ui.rs` draws the same pointer over the real window: a click-through, capture-excluded pop-up laid over the target window, hidden wherever another window is in front of that one, also halfway through a glide, and closed while any chat holds full-screen control, because the helper refuses a click where Orbit's window is on top.
+- **App control from the chat (D27).** `request_access` with App control off waits on a **Turn on** / **Keep off** card (`CardKind::AppControl`) instead of failing. **Keep off** holds until pi closes the chat's connection, which it also does when New Task reuses the process. The app's own card follows in the same place, so a click answers only the card it began on, and the second half of a double click answers none.
 
 - **Cards above the composer.** Errors, above-editor widgets, computer activity,
   run status, the queue, questions and approvals share the editor width and
@@ -1258,6 +1528,19 @@ plain `http://` URL) falls back to the alt text and an **Open** action. `file://
 `data:` images never load. This revises the earlier passive-image rule; PDF export
 still omits remote images. Covered by layout tests for inline, wide, quoted and
 failing images; not yet verified by hand in the running app.
+
+GitHub bodies (pull requests, issues, comments, reviews) are Markdown with raw HTML in it.
+`gh_html.rs` rewrites the tags GitHub allows as Markdown and drops comments;
+`transcript_view::render_github_document` draws the result under `LineBreaks::GitHub`,
+where a line break is one, `<details>` folds and a quote holds blocks of its own. In
+documents an image flows with the text beside it, takes its `width`/`height`/`align` and
+its dark-mode source, and an SVG paints at its own size rather than its bitmap's. A body
+GitHub cut short closes what was still open. Nesting stops at a fixed depth, so a hostile
+comment cannot run the stack out. In the transcript, where the text is one selectable run,
+an image inside a line stays a link. Not covered: small `<sub>` text, `#123` and
+`@name` links, and Mermaid types other than flowcharts. Covered by converter, parser and
+layout tests, and by painting real comments of this repository offscreen; not yet verified
+by hand in the running app.
 
 The shared tooltip fades in on the interaction motion role; persistent update
 notice actions and their close control use the retargetable hover treatment.
@@ -1545,6 +1828,35 @@ releases its loading state, even when no title is produced.
 window to a new task (which parks it), then drops the parked process before
 removing the file. The session menu's **Branch from a message…** opens the
 rewind picker, switching to the session first and waiting for its `get_state`.
+**Session tree** (`session_tree.rs`, `app/session_tree_ui.rs`) lists every
+prompt of the open session, indented where it forks. It reads `get_entries`,
+not `get_tree`: pi nests each entry inside its parent, so an ordinary long
+conversation exceeds serde_json's 128-level limit. pi's RPC cannot move between
+branches, so the quota extension registers `/orbit-go-to` (hidden from the `/`
+menu) which calls `navigateTree`; without it the command is not offered. A
+prompt with no answer goes back to an empty composer, line breaks and images
+included, because pi steps to the message before it. Sends and session changes
+wait until the new branch's history is read. **Open Parent Session** reads `parentSession` from the
+session header; **New Task Linked to This Session** passes it to `new_session`.
+**Shell commands** (`app/shell_run.rs`): `!command` sends pi's `bash`,
+`!!command` adds `excludeFromContext`. Only text typed in the composer can run;
+`submit_as` always sends a prompt, so a regenerated message starting with `!`
+cannot. One runs at a time per session. It counts as live work, so its process
+is not evicted, restarted, rewound or cloned under it, and it finishes in the
+background after a switch. pi sends no message event for the result, so the row
+is added from the response, or at `agent_settled` when a run is streaming,
+which is when pi stores it. Escape stops the command before the agent. An MCP
+change made meanwhile is applied when the command ends.
+**Next Model** steps through the picker's list with `set_model`: pi's
+`cycle_model` does not know which models are hidden in Settings.
+**HTML export** (`app/html_export.rs`): pi would overwrite its target, so it
+writes to a private folder and Orbit copies with `create_new`. Exports can
+overlap. **Not offered:**
+`get_last_assistant_text`, because Copy Last Response already has the text.
+**Limits:** pi does not save a session holding only shell commands until the
+first answer; a reconnected remote session loses the live card, not the stored
+result; HTML export and the parent commands are for local sessions; an export
+still being written when you switch session is dropped.
 A launch with no remembered folder uses `first_launch_workspace`:
 the process cwd unless it is a filesystem root or inside the executable's
 directory, otherwise the home folder. The **Work in** picker groups its rows
@@ -1574,15 +1886,64 @@ The row's **Models**/**Configure** dialog edits the ids, endpoint
 and key (the text field is the bulk-paste path; **Fetch models** adds the endpoint's ids to
 it) and does not repeat the list.
 
+The composer's model picker labels two kinds of model. **Default** is the model
+new sessions start on (`session_default`, resolved against the live catalog, so
+an unset or missing default labels nothing). **Recommended** is pi's own pick for
+the provider (`recommended_models.rs`): RPC does not expose pi's
+`defaultModelPerProvider`, so this is a copy from pi 1.11.0 to refresh when pi's
+changes. Extra accounts follow their provider; a provider pi has no pick for gets
+no label.
+
+The thinking picker labels levels the same way. **Default** is the level a new
+session on the current model starts at (`thinking_defaults.rs`): Orbit's session
+default for its own model, else pi's order over `settings.json` (user, then a
+trusted project's), `modelThinkingLevels` → `defaultThinkingLevel` → `medium`,
+clamped to the model's levels as pi clamps it. pi does not expose the answer over
+RPC, so the files are read once when the picker opens; in a remote session, whose
+pi reads the host's files, only Orbit's own default is labelled. **Recommended** is
+the level the model's maker publishes as the one to start on
+(`recommended_thinking.rs`, a hand-kept table with its sources): no provider sends
+one, so a model without published advice gets no label, and an API default alone
+does not count as advice.
+
+A model comes back at the level **last used** on it. pi starts every `set_model` at the level in
+its settings, so Orbit notes the level a person picks, cycles to or sends a message at
+(`last_thinking.rs`, `~/.orbit-pi/last-thinking.json`, per provider and model) and sends it once
+pi has answered the switch, unless a level was chosen in the meantime; sent earlier, pi's own reset would overwrite it. A model never used
+gets Orbit's session default when it is that model, and is otherwise left to pi, as is a level
+the model no longer has. New and resumed sessions are untouched (D12).
+
+A row in **Recents** has a remove button, with `shift-delete` / `shift-backspace` as its keyboard
+route. It takes the model off that list only: the model stays under its provider or Favorites,
+keeps its level, and returns to Recents when it is next picked.
+
+**Fast mode** asks OpenAI for its Fast service tier. pi 1.11.0 has no setting for it, so
+`contrib/orbit-fast-mode-extension/` adds `service_tier: "priority"` in
+`before_provider_request` for sessions listed in `~/.orbit-pi/fast-mode.json`, read on every
+request. The composer's **Fast** switch (`fast_mode.rs`) writes that file: off by default, per
+session, so a new task, a clone and a subagent start at the standard speed. The file can also be
+written by another Orbit window or by the agent, so an open session's switch is checked against it
+every second and says so when it changes. A choice made before the task has an id waits for that
+task and is dropped when another session is opened first. This file, the levels above and Recents
+are written on one thread (`small_store.rs`), so a slow disk holds up no frame; a change to the
+first two locks its file, so two Orbit processes do not undo each other's. Both sides use one
+`models.json`: the models with a fast rate and how many times the usage each takes (ChatGPT
+sign-in 2× or 2.5×, API key 2×), hand-kept from OpenAI's pricing pages. The switch is hidden for
+every other model, in SSH sessions (the extension is not in their bundle) and when the extension
+could not be installed. Codex answers `default` for requests it served fast, and pi corrects its
+cost only for a tier it set itself, so the extension doubles the cost of those replies; API-key
+replies are priced from OpenAI's own answer. **Claude Code** has no switch, for fast mode or for
+Ultracode: `pi-claude-code` starts `claude` with its own settings, no tools and one turn per
+request, so there is no way in for the first and nothing for the second to orchestrate.
+
 Provider **accounts** (D21) ship as an **Accounts** panel in each provider's row
 (add, rename, remove, and each account's sign-in state) and as one provider row per
 account right after its provider, where that account signs in and manages its
 models. All accounts are live in every session at once and appear in the model
 picker as `<Provider> · <name>`. Covered by the account-store tests (aliases,
 migration, sign-out on remove), the rendered Providers-page test, the bundled
-extension tests and `contrib/orbit-accounts-extension` `node --test`. Not yet:
-a manual GUI pass on the panel, accounts of `models.json` custom providers, and
-removing the retired per-session routing plumbing.
+extension tests and `contrib/orbit-accounts-extension` `node --test`. Accounts of
+`models.json` custom providers work the same way and sign in with an API key.
 
 Subagents (D18) ship the delegation tool, agent discovery, the three run modes, the caps, the
 mode/ceiling pre-flight, child cost reporting and the delegation card (per-child rows with the
@@ -1882,7 +2243,7 @@ The optional Open shortcut is a quiet divided footer. Compact grouping and expli
 1.3 line height retain readability. Shared floating elevation, the 500 ms opening
 delay, cached data and keyboard preview path remain; a 200 ms leave grace permits
 pointer handoff into the card for scrolling, including a keyboard-opened preview.
-No I/O is added to rendering. Native screen-reader semantics, keyboard-only scrolling
+No I/O is added to rendering. Keyboard-only scrolling
 of preview contents and on-device visual verification remain unverified.
 
 Idle session rows use secondary ink for prompt previews and muted ink for age and location. Open rows lift metadata to secondary. Header panel toggles use muted ink when closed and primary when open. Over full-window wallpaper, neutral row text uses primary ink and closed toggles use secondary for contrast.
@@ -1965,13 +2326,16 @@ controls, so no glyph is a guess. A button that already shows its label does not
 it on hover: New Task, the Git tabs, and a widened access chip keep their visible text
 as the label, while truncated text and icon-only controls keep a tooltip.
 
-The top bar's dirty-tree `+N −N` chip opens the Git page on **Changes**, so the
+The top bar's dirty-tree `+N −N` chip shows git's own count of uncommitted lines (the
+branch watcher's `git status`) and opens the Git page on **Changes**, so the
 counts reveal the files they name instead of opening Review; the plain
 side-panel glyph still toggles the Review dock.
 
 The Git page uses the shell title row for Back and **folder / Git**.
-Local tabs show the branch, ahead/behind counts and outlined Fetch, Pull
-and Push actions. On signed-in GitHub pages at least 1000px wide the account
+Local tabs show the branch, ahead/behind counts and outlined Fetch, Pull,
+Push and Sync actions, each with its icon; a bar too narrow for the labels
+keeps the icons and names them in tooltips. The **…** menu lists the same
+four on every tab, disabled by the same rule. On signed-in GitHub pages at least 1000px wide the account
 and the current tab's action take their place (New issue, New pull request
 or Refresh). The **…** menu holds repository information, the star control,
 the branch pull request and additional Git actions. When the list has room,
@@ -2144,7 +2508,7 @@ the section headings; when pi is unavailable the draft falls back to the notes
 themselves. Screenshots are supported too: they upload with
 `gh issue create --attach` when `gh` supports the upload and the account has permission (Orbit writes them to a temp
 directory first). Otherwise, when the CLI reports a pre-creation limitation or is signed out, GitHub's prefilled web form and the saved image folder open for the user to drag the images in.
-Filing goes to `imrj05/orbit` with the machine's build details attached — Orbit
+Filing goes to `imrj05/orbit-pi` with the machine's build details attached — Orbit
 version, app ID (`dev.orbit.pi`), OS and architecture, install kind, pi CLI
 version, and the signed-in `gh` account — through `gh issue create --repo` when
 the CLI is installed and authenticated, falling back to GitHub's new-issue page
@@ -2165,10 +2529,7 @@ These persistent hints, button tooltips, and the Shortcuts reference track the
 preference, with dedicated chat-only shortcut context to protect other fields.
 Non-blocking optional model questions remain outside this change.
 
-Terminal tabs wear the attached look (`Tab::attached`, `attached_strip`, `attached_band` in
-`ui/tab.rs`): the active tab is a drawn path that curves out into a band in the same fill,
-which replaces the header's hairline, and resting tabs are faded labels parted by dividers.
-Only the terminal uses it; the viewer, Git, Subagents and computer dock keep the pill tab.
+Terminal tabs are the shared pill tabs (`ui/tab.rs`).
 
 Follow-up suggestions (opt-in, Settings → Agent) are one next message painted as ghost
 text in the empty composer, replacing the earlier row of three chips. The bundled
@@ -2207,6 +2568,39 @@ re-reads `get_messages` so the live chat adopts pi's compacted projection
 (summary + kept entries) instead of holding the pre-compaction history until
 the session is reopened.
 
+Screen readers (#151) — GPUI 0.3 publishes an AccessKit tree (NSAccessibility, UI
+Automation, AT-SPI) while assistive technology is connected, and builds nothing otherwise.
+The vendored GPUI adds painted text to it and treats anything clickable as a button
+(`vendor/gpui/README.orbit.md` › *Accessibility*); `ui/` components set role, name and
+state. `.tip(…)` is an icon-only control's name, so the tooltip and the spoken name cannot
+differ; `scripts/check_a11y.py` fails on one without, in CI. Transcript rows are articles
+named by author, with headings by level. Run status, toasts and the row the arrow keys are
+on in the palette and pickers are live regions (`ui::a11y::announcer`): focus stays in the
+search field there, so nothing else would be read. A masked field exposes only its mask.
+Text fields accept a value written by assistive technology as one undoable edit.
+`app/a11y_tests.rs` reads the real tree for every settings page, the sidebar, a chat and the
+palette, and fails on a control with no name or no press action. Known limits: a text field
+reports its whole value, not the caret, selection or lines, so character-by-character review
+and inserting at the caret through the accessibility API do not work; rows outside a
+virtualized list's viewport are absent until scrolled to; a streaming reply is announced
+when its state changes, not word by word. The macOS tree and button presses were checked in
+the running app; nobody has yet listened to it with VoiceOver, Narrator or Orca.
+
+List tool cards (#150) — `transcript_view/tool_lists.rs` draws `todo` / `todo_write` /
+`plan` / `update_plan` as a checklist and `grep` / `search` / `find` / `glob` results as
+rows grouped by file, in place of the Arguments and Output sections. A list's state comes
+from the result's `details` first, then its arguments. Each item's state is also named for
+screen readers. Parsing is all or nothing: a payload
+with any part it cannot read, and every failed call, keeps the generic card. Long lists fold
+through `render_folding_rows`, shared with the inline edit diff.
+
+Oversized-request warning (#146) — `request_budget.rs` adds up the base64 images in the
+history since the last compaction, plus the ones queued and attached, and compares them with the
+model's request cap: `inputLimits.maxRequestBytes` from pi's catalog, else the measured
+value in `docs/provider-request-limits.md`. Past it, a toast appears before the send, once
+per session, and the send still goes out. Without a known cap there is no warning. Only
+images are counted, so a request just under the cap can still be refused.
+
 Agent call details — an activity group or a tool card the reader has not opened
 themselves — default to following the run: open while the turn streams, closed
 once it settles. Settings → Agent → Agent call details can pin them always
@@ -2228,7 +2622,20 @@ text. A tint the palette collapsed onto body ink falls back to the default hue.
 
 The keyboard layer is command-registry driven (`commands.rs`, D13): every app
 command declares its chord once, and the command palette, Settings →
-Shortcuts, and tooltips all render from that table. The palette gained session
+Shortcuts, and tooltips all render from that table. Settings → Shortcuts edits
+the keys (`app/shortcuts_ui.rs`): **+** records the next key press, × removes
+one, **Reset** and **Reset all** restore defaults, and a key another command
+has is moved only after **Replace**. The recorder is a keystroke interceptor
+installed ahead of the app's others, so recording ⌘N starts no session, and a
+key that stays down is ignored until it is released. Search takes a name or
+pressed keys. A change applies at once and is saved off the UI thread. On
+macOS a ⌃ key added without ⌘ does not fire in the terminal or in pi's custom
+screens, so ⌃C still interrupts; both also consume ⌃ keys, or macOS would offer
+them to the menu bar. On macOS, text fields take ⌃A/E/B/F/P/N as native ones do
+(`control_key_bindings`), so no command can have those keys; ⌃A and ⌃E go to the
+ends of the whole line, where ⌘← and ⌘→ stop at the wrapped row's. Off macOS all
+but Ctrl+E are commands or Select All, which keep them. Two-step shortcuts, import and export, and reloading a hand edit
+while Orbit runs are not supported. The palette gained session
 rename/pin/clone/delete, model and thinking pickers (⌘⇧M / ⌘⇧T), Review
 (⌘⇧R), and the shortcut reference (⌘/). Session management is number- and
 cycle-addressable: ⌘1…⌘9 open the Nth session in the sidebar's visible order
@@ -2378,16 +2785,15 @@ the product; the per-item detail lives in AGENTS.md.
 | P2 | Data layer: serde models, sessions/catalog/workbench clients | ✅ Shipped |
 | P3 | Core chat: transcript, streaming, markdown, composer, tools, diff | ✅ Shipped (stream veil + explicit ≤8.3 Hz pipeline open) |
 | P4 | Workbench pages + settings persistence | ✅ Shipped (plus Explorer/Files, terminal, Git/GitHub, localization, updater) |
-| P5 | Mermaid + a11y | ◐ Native flowchart rendering + code-block fallback for the rest + reduce-motion shipped; other diagram types and screen-reader labeling open; keyboard focus now paints a 2px `focus_ring` edge on buttons and switches (WCAG 2.4.11), tree rows still unpainted |
-| P6 | Tests, perf harness, packaging/notarization, CI | ◐ Unit/live tests, 10k perf test, signed `.app`/DMG, CI shipped; on-device scroll benchmark + streaming edge coverage open |
+| P5 | Mermaid + a11y | ◐ Native flowchart rendering + code-block fallback for the rest + reduce-motion shipped; other diagram types open; screen-reader names, roles and announcements shipped (#151), a listening pass open; keyboard focus now paints a 2px `focus_ring` edge on buttons and switches (WCAG 2.4.11), tree rows still unpainted |
+| P6 | Tests, perf harness, packaging/notarization, CI | ◐ Unit/live tests, 10k perf test, signed `.app`/DMG, CI shipped; repeatable on-device frame-time runs for streaming, scroll, palette and divider drag, with before/after comparison (`scripts/run-perf.py`, #149); streaming edge coverage open |
 
 Transcript Markdown export is available from each settled response's footer and,
 for the visible projection, from the command palette; it excludes thinking, tool
 output and image data and refuses to overwrite existing files. Manual GUI
 verification remains open (`docs/plans/transcript-actions.md`).
 
-Open backlog (detail in AGENTS.md): on-device scroll-perf measurement,
-stream veil, explicit streaming commit pipeline, screen-reader labeling, richer
+Open backlog (detail in AGENTS.md): stream veil, explicit streaming commit pipeline, a VoiceOver listening pass, richer
 per-tool renderers, Windows/Linux native polish.
 
 ## Top risks (with mitigations)

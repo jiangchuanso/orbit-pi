@@ -427,6 +427,7 @@ impl PiClient {
         program: &str,
         attach: SupervisorAttach,
     ) -> Result<Self> {
+        isolate_descriptors(&mut command);
         let mut child = command
             .spawn()
             .with_context(|| format!("failed to spawn supervised bridge `{program}`"))?;
@@ -599,6 +600,7 @@ impl PiClient {
         label: &str,
         assets: Vec<u8>,
     ) -> Result<Self> {
+        isolate_descriptors(&mut command);
         let mut child = command
             .spawn()
             .with_context(|| format!("failed to spawn `{label} --mode rpc`"))?;
@@ -1323,7 +1325,9 @@ fn write_json_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
 
 impl Drop for PiClient {
     fn drop(&mut self) {
-        terminate(&mut self.child);
+        // pi is killed, so its own shutdown never removes the report.
+        let token = std::mem::take(&mut self.subagent_status_token);
+        terminate(&mut self.child, move || remove_status_file(&token));
         // Break the writer thread out of its channel recv; the write to the
         // dead child's stdin errors and the thread exits.
         let _ = self.commands_tx.send(Outgoing {
@@ -1331,6 +1335,19 @@ impl Drop for PiClient {
             key: String::new(),
             control: None,
         });
+    }
+}
+
+/// Remove the report the bundled subagents extension left for this process
+/// (`statusPath` in `contrib/orbit-subagents-extension/index.js`). Only the
+/// client holding `token` ever reads it.
+fn remove_status_file(token: &str) {
+    if token.is_empty() {
+        return;
+    }
+    if let Some(home) = home_dir() {
+        let name = format!("subagents-status-{token}.json");
+        let _ = std::fs::remove_file(home.join(".orbit-pi").join(name));
     }
 }
 
@@ -1345,18 +1362,23 @@ impl Drop for PiClient {
 ///
 /// Unix keeps the plain kill: pi starts its tool children detached there, so
 /// only pi's own shutdown path can reach them.
-fn terminate(child: &mut Child) {
+///
+/// `after` runs once pi can no longer write anything: on Windows that is later,
+/// on the thread that does the killing.
+fn terminate(child: &mut Child, after: impl FnOnce() + Send + 'static) {
     // A child that already exited may have had its pid handed to someone else:
     // the tree walk must never start from a stranger's pid.
     if !matches!(child.try_wait(), Ok(None)) {
+        after();
         return;
     }
     #[cfg(windows)]
-    terminate_tree(child.id());
+    terminate_tree(child.id(), after);
     #[cfg(not(windows))]
     {
         let _ = child.kill();
         let _ = child.wait();
+        after();
     }
 }
 
@@ -1373,7 +1395,7 @@ fn terminate(child: &mut Child) {
 /// zombie to reap either: closing pi's handle is the only cleanup a dropped
 /// `Child` owes, so nothing here needs the caller to wait.
 #[cfg(windows)]
-fn terminate_tree(pid: u32) {
+fn terminate_tree(pid: u32, after: impl FnOnce() + Send + 'static) {
     thread::spawn(move || {
         let mut taskkill = std::process::Command::new("taskkill");
         taskkill
@@ -1383,6 +1405,7 @@ fn terminate_tree(pid: u32) {
             .stderr(Stdio::null());
         hide_console(&mut taskkill);
         let _ = taskkill.status();
+        after();
     });
 }
 
@@ -1403,6 +1426,45 @@ pub fn hide_console(command: &mut std::process::Command) {
         command.creation_flags(0x0800_0000);
     }
     #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+/// Keep a **long-lived** child from inheriting pipes that are not its own.
+///
+/// macOS cannot create a pipe that is private from the start: `std` makes it
+/// and marks it close-on-exec a moment later. A child another thread starts in
+/// that moment is born holding a copy. If the pipe was the output of a `git`
+/// or `sw_vers`, [`std::process::Command::output`] then waits for the copy to
+/// close, which is when the child exits: for a pi, never in practice.
+///
+/// So a child that lives on drops what it was not given. Call this on every
+/// command that outlives the call that starts it; a command that ends by
+/// itself releases the pipe soon enough. Linux creates its pipes private and
+/// Windows inherits nothing it is not handed, so this is a no-op there.
+pub fn isolate_descriptors(command: &mut std::process::Command) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        /// Far past what the app holds open, and quick to walk.
+        const HIGHEST: libc::c_int = 8192;
+        // SAFETY: takes no arguments and only reads this process's limit.
+        let limit = unsafe { libc::getdtablesize() }.clamp(3, HIGHEST);
+        // SAFETY: the closure runs in the forked child before exec, where only
+        // async-signal-safe calls are allowed; `fcntl` is one, and nothing here
+        // allocates or locks. Marking instead of closing leaves alone the pipe
+        // `std` itself reports a failed exec through.
+        unsafe {
+            command.pre_exec(move || {
+                for descriptor in 3..limit {
+                    libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = command;
     }
@@ -2153,5 +2215,47 @@ mod package_root_tests {
         ];
         versions.sort_by_key(|version| version_key(version));
         assert_eq!(versions, vec!["1.0.2", "1.0.9", "1.0.10"]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod isolate_tests {
+    use super::isolate_descriptors;
+
+    /// Starting commands from many threads at once is what leaks a pipe: before
+    /// `isolate_descriptors` about one child in fifty listed a stray one here.
+    #[test]
+    fn a_child_keeps_only_its_own_descriptors() {
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..60 {
+                        let mut command = std::process::Command::new("/bin/ls");
+                        command.arg("/dev/fd");
+                        isolate_descriptors(&mut command);
+                        let output = command.output().expect("ls runs");
+                        let listed = String::from_utf8_lossy(&output.stdout).into_owned();
+                        // Its own three, the directory it reads, and that
+                        // directory's `/dev/fd` handle.
+                        assert!(
+                            listed.lines().all(|fd| fd.parse::<u32>().is_ok_and(|fd| fd <= 4)),
+                            "stray descriptors: {listed}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("no stray descriptor");
+        }
+    }
+
+    /// A program that does not exist still reports so: the pipe `std` uses for
+    /// that is one of the descriptors walked.
+    #[test]
+    fn a_failed_start_is_still_an_error() {
+        let mut command = std::process::Command::new("/nonexistent/orbit-test");
+        isolate_descriptors(&mut command);
+        assert!(command.spawn().is_err());
     }
 }

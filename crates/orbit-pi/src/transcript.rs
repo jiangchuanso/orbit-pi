@@ -162,10 +162,101 @@ pub struct SummaryRow {
     pub tokens_before: Option<u64>,
 }
 
+/// A shell command the user ran from the composer (`!command`), stored by pi
+/// as a `bashExecution` message. Its own row: neither side of the
+/// conversation said it.
+#[derive(Clone)]
+pub struct ShellRow {
+    /// The command and its result in the shape of an agent `bash` call, so
+    /// the row draws with the same card.
+    pub call: ToolCall,
+    /// `!!command`: the model never sees the command or its output.
+    pub excluded: bool,
+    /// The user stopped it.
+    pub cancelled: bool,
+    /// Where pi kept the full output when it was too long to store.
+    pub full_output_path: Option<String>,
+}
+
+impl ShellRow {
+    /// Read a stored `bashExecution` message, or the `bash` response, which
+    /// carries the same result fields.
+    fn from_value(value: &Value) -> Option<Self> {
+        let command = value.get("command")?.as_str()?;
+        let flag = |key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
+        let cancelled = flag("cancelled");
+        let exit_code = value.get("exitCode").and_then(Value::as_i64);
+        let output = value.get("output").and_then(Value::as_str).unwrap_or_default();
+        let mut call = ToolCall::from_value("bash", Some(&serde_json::json!({ "command": command })));
+        call.output = Some(serde_json::json!({
+            "content": [{ "type": "text", "text": output }]
+        }));
+        call.failed = !cancelled && exit_code.is_some_and(|code| code != 0);
+        call.details = exit_code.map(|code| serde_json::json!({ "exitCode": code }));
+        call.facts.truncated = flag("truncated");
+        Some(Self {
+            call,
+            excluded: flag("excludeFromContext"),
+            cancelled,
+            full_output_path: value
+                .get("fullOutputPath")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
+    pub fn command(&self) -> &str {
+        self.call
+            .args
+            .as_ref()
+            .and_then(|args| args.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    /// Whether the command or its output holds `needle` (already lowercase).
+    fn contains(&self, needle: &str) -> bool {
+        self.command().to_lowercase().contains(needle)
+            || self
+                .call
+                .output
+                .as_ref()
+                .and_then(tool_result_output)
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.to_lowercase().contains(needle))
+    }
+
+    /// The row as an exported section. It is something the user did, so it is
+    /// always included, like their prompts.
+    fn export_markdown(&self) -> String {
+        let mut out = format!("## Shell command\n\n{}", export_code_block(self.command()));
+        if let Some(output) = self.call.export_output() {
+            out.push_str("\n\n");
+            out.push_str(&export_code_block(&output));
+        }
+        let code = self
+            .call
+            .details
+            .as_ref()
+            .and_then(|details| details.get("exitCode"))
+            .and_then(Value::as_i64)
+            .filter(|&code| code != 0);
+        if self.cancelled {
+            out.push_str("\n\n[Stopped before it finished.]");
+        } else if let Some(code) = code {
+            out.push_str(&format!("\n\n[Exit code {code}.]"));
+        }
+        out
+    }
+}
+
 pub struct ChatMessage {
     pub user: bool,
     /// A compaction/branch-summary boundary card instead of a turn.
     pub summary: Option<SummaryRow>,
+    /// A command the user ran, instead of a turn.
+    pub shell: Option<ShellRow>,
     /// A turn's steps in sequence — thinking/tools/text per step.
     pub steps: Vec<Step>,
     /// Images attached to a user message (live prompt or session reload).
@@ -191,9 +282,14 @@ impl ChatMessage {
     }
 
     /// A real assistant turn — the counterpart of [`Self::user`], and false
-    /// for summary rows (which are also not user messages).
+    /// for summary and shell rows (which are also not user messages).
     pub fn is_assistant(&self) -> bool {
-        !self.user && self.summary.is_none()
+        !self.user && !self.is_standalone()
+    }
+
+    /// A row that is not a turn: a summary boundary or a shell command.
+    pub fn is_standalone(&self) -> bool {
+        self.summary.is_some() || self.shell.is_some()
     }
 
     /// Whether the message has any visible text, without joining it.
@@ -452,6 +548,7 @@ impl ChatMessage {
         Self {
             user: false,
             summary: None,
+            shell: None,
             steps: vec![Step::default()],
             images: Vec::new(),
             elapsed: None,
@@ -464,13 +561,16 @@ impl ChatMessage {
     /// Parse one `AgentMessage` JSON value from pi. Live message events wrap
     /// the message under `"message"`; snapshots list it flat — accept both.
     /// Blocks become ONE step: the reasoning, the calls, and the text.
-    fn from_value(value: &Value) -> Option<ChatMessage> {
+    pub(crate) fn from_value(value: &Value) -> Option<ChatMessage> {
         let value = value.get("message").unwrap_or(value);
         let role = value.get("role")?.as_str()?;
         // Compaction and branch summaries are real boundary rows (pi's TUI
         // renders both): keep them visible in the conversation.
         if role == "compactionSummary" || role == "branchSummary" {
             return Some(Self::summary_row(role, value));
+        }
+        if role == "bashExecution" {
+            return Self::shell_row(value);
         }
         // Only user and assistant turns are conversational rows. pi
         // interleaves context-only entries — the `system` loadout/tool-change
@@ -487,6 +587,7 @@ impl ChatMessage {
         let mut message = ChatMessage {
             user,
             summary: None,
+            shell: None,
             steps: vec![Step::default()],
             images: Vec::new(),
             elapsed: None,
@@ -575,6 +676,16 @@ impl ChatMessage {
         Some(message)
     }
 
+    /// A command the user ran. The step stays empty for the same reason as a
+    /// summary's: `text()` must stay clear of the answer paths.
+    fn shell_row(value: &Value) -> Option<Self> {
+        Some(Self {
+            shell: Some(ShellRow::from_value(value)?),
+            finished_at: parse_timestamp(value.get("timestamp")),
+            ..Self::empty_assistant()
+        })
+    }
+
     /// One compaction/branch-summary boundary row. The step stays empty: the
     /// summary renders as its own card, and `text()` must stay clear of turn
     /// navigation, search, and answer-copy paths.
@@ -590,6 +701,7 @@ impl ChatMessage {
                     .to_string(),
                 tokens_before: value.get("tokensBefore").and_then(Value::as_u64),
             }),
+            shell: None,
             steps: vec![Step::default()],
             images: Vec::new(),
             elapsed: None,
@@ -1073,7 +1185,7 @@ fn parse_timestamp(value: Option<&Value>) -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -1107,32 +1219,6 @@ fn count_lines(value: Option<&Value>) -> u64 {
             }
         })
         .unwrap_or(0)
-}
-
-/// Count added/removed lines from the `edit` / `write` tool calls inside a
-/// message value. Counts are honest — they only reflect what the agent did.
-pub(crate) fn diff_from_message(value: &Value) -> (u64, u64) {
-    let mut added = 0u64;
-    let mut removed = 0u64;
-    let Some(Value::Array(blocks)) = value
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .or_else(|| value.get("content"))
-    else {
-        return (0, 0);
-    };
-    for block in blocks {
-        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind != "toolCall" && kind != "tool_call" {
-            continue;
-        }
-        let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-        let args = block.get("arguments").unwrap_or(&Value::Null);
-        let (a, r) = tool_line_stats(name, args);
-        added += a;
-        removed += r;
-    }
-    (added, removed)
 }
 
 type ExpandedActivities = Rc<RefCell<HashMap<(usize, usize), bool>>>;
@@ -1356,6 +1442,12 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// The list's scroll position, for the scripted performance run.
+    #[cfg(debug_assertions)]
+    pub(crate) fn scroller(&self) -> &crate::message_scroller::MessageScrollerState {
+        &self.scroller
+    }
+
     pub fn new() -> Self {
         let messages = Rc::new(RefCell::new(Vec::new()));
         Self {
@@ -1505,8 +1597,14 @@ impl Transcript {
 
     /// Where the text menu's file items (Open, Reveal, Copy Path, Save As)
     /// send a path written in this transcript; `None` leaves them out.
-    pub fn set_file_opener(&self, opener: Option<crate::transcript_view::FileOpener>) {
-        self.text_selection.borrow_mut().files = opener;
+    pub fn set_file_opener(
+        &self,
+        opener: Option<crate::transcript_view::FileOpener>,
+        project_files: Option<crate::mentions::ProjectFiles>,
+    ) {
+        let mut text = self.text_selection.borrow_mut();
+        text.files = opener;
+        text.project_files = project_files;
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -1633,6 +1731,13 @@ impl Transcript {
                 });
                 continue;
             }
+            if let Some(shell) = &message.shell {
+                sections.push(PdfSection {
+                    markdown: shell.export_markdown(),
+                    images: Vec::new(),
+                });
+                continue;
+            }
             let text = message.text();
             let work = export_work(message, options);
             if text.is_empty() && message.images.is_empty() && work.is_empty() {
@@ -1666,6 +1771,11 @@ impl Transcript {
             if let Some(summary) = &message.summary {
                 out.push_str("## Context summary\n\n");
                 out.push_str(summary.summary.trim_end());
+                out.push_str("\n\n");
+                continue;
+            }
+            if let Some(shell) = &message.shell {
+                out.push_str(&shell.export_markdown());
                 out.push_str("\n\n");
                 continue;
             }
@@ -1940,7 +2050,7 @@ impl Transcript {
         };
         // A summary boundary is not a streamed turn: land it as its own row
         // (it cannot continue a run, and nothing may stream into it).
-        if message.is_summary() {
+        if message.is_standalone() {
             self.set_tail_row(false);
             let mut messages = self.messages.borrow_mut();
             messages.push(message);
@@ -2289,7 +2399,7 @@ impl Transcript {
             return false;
         };
         // A summary boundary is never a streamed turn; land it as its own row.
-        if final_message.is_summary() {
+        if final_message.is_standalone() {
             return self.on_message_boundary(value);
         }
         if final_message.user {
@@ -3087,15 +3197,16 @@ impl Transcript {
         self.messages.borrow().is_empty()
     }
 
-    /// Text of the first real user prompt, if any. The sidebar uses it as the
-    /// placeholder row's preview while the session file is not yet on disk
-    /// (pi flushes lazily), so the open session never reads as title-only.
+    /// The first real user prompt as a preview shows it, if any. The sidebar
+    /// uses it as the placeholder row's preview while the session file is not
+    /// yet on disk (pi flushes lazily), so the open session never reads as
+    /// title-only.
     pub fn first_user_message(&self) -> Option<String> {
         self.messages
             .borrow()
             .iter()
             .find(|message| message.user && !message.text().trim().is_empty())
-            .map(|message| message.text())
+            .map(|message| crate::review_comments::format::preview(&message.text()).into_owned())
     }
 
     /// Timestamp of the last stamped user prompt. Assistant and tool output
@@ -3288,6 +3399,7 @@ impl Transcript {
         messages.push(ChatMessage {
             user: true,
             summary: None,
+            shell: None,
             steps: vec![Step {
                 text: trimmed.to_string(),
                 ..Step::default()
@@ -3301,6 +3413,17 @@ impl Transcript {
             aborted: false,
         });
         drop(messages);
+        self.insert_row();
+        true
+    }
+
+    /// Add the row for a shell command that finished: `record` is the
+    /// `bashExecution` message pi stored, which it sends no event for.
+    pub fn append_shell_row(&mut self, record: &Value) -> bool {
+        let Some(message) = ChatMessage::shell_row(record) else {
+            return false;
+        };
+        self.messages.borrow_mut().push(message);
         self.insert_row();
         true
     }
@@ -3341,12 +3464,19 @@ impl Transcript {
 
     /// Message indices whose text contains `needle` (already lowercased), in
     /// append order — drives the in-transcript find.
+    pub(crate) fn history_image_bytes(&self) -> usize {
+        crate::request_budget::history_image_bytes(&self.messages.borrow())
+    }
+
     pub fn find_messages(&self, needle: &str) -> Vec<usize> {
         self.messages
             .borrow()
             .iter()
             .enumerate()
-            .filter(|(_, message)| message.text().to_lowercase().contains(needle))
+            .filter(|(_, message)| {
+                message.text().to_lowercase().contains(needle)
+                    || message.shell.as_ref().is_some_and(|shell| shell.contains(needle))
+            })
             .map(|(ix, _)| ix)
             .collect()
     }
@@ -3410,6 +3540,7 @@ impl Transcript {
         agent_calls: crate::agent_call_display::AgentCallDisplay,
         review_changes: Option<crate::transcript_view::ReviewOpener>,
         image_opener: Option<crate::transcript_view::ImageOpener>,
+        review_threads: Option<crate::transcript_view::ReviewThreadLinks>,
         dock_opener: Option<crate::transcript_view::DockOpener>,
         rewind: Option<crate::transcript_view::RewindOpener>,
         regenerate: Option<crate::transcript_view::RegenerateOpener>,
@@ -3487,6 +3618,7 @@ impl Transcript {
                 summary_usage,
                 review_changes,
                 image_opener,
+                review_threads,
                 dock_opener,
                 rewind,
                 regenerate,
@@ -3526,7 +3658,7 @@ pub struct ActivityCounts {
 
 fn activity_counts(messages: &[ChatMessage]) -> ActivityCounts {
     let mut counts = ActivityCounts::default();
-    for message in messages.iter().filter(|message| !message.is_summary()) {
+    for message in messages.iter().filter(|message| !message.is_standalone()) {
         if message.user {
             counts.sent += 1;
             continue;
@@ -3560,6 +3692,7 @@ mod tests {
         let message = |user: bool, steps: Vec<Step>, summary: Option<SummaryRow>| ChatMessage {
             user,
             summary,
+            shell: None,
             steps,
             images: Vec::new(),
             elapsed: None,
@@ -4570,6 +4703,7 @@ mod tests {
         let mut message = ChatMessage {
             user: false,
             summary: None,
+            shell: None,
             steps: vec![Step {
                 generation_time: Some(Duration::from_secs(3)),
                 duration: Some(Duration::from_secs(9)),
@@ -4606,6 +4740,7 @@ mod tests {
         let message = ChatMessage {
             user: false,
             summary: None,
+            shell: None,
             steps: vec![
                 Step {
                     generation_time: Some(Duration::from_millis(400)),
@@ -4626,6 +4761,7 @@ mod tests {
         let bare = ChatMessage {
             user: false,
             summary: None,
+            shell: None,
             steps: vec![Step::default()],
             images: Vec::new(),
             elapsed: None,
@@ -5388,48 +5524,6 @@ mod tests {
             .expect("message")
             .usage()
             .is_none());
-    }
-
-    #[test]
-    fn diff_from_message_sums_edit_and_write() {
-        let message = json!({
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "toolCall",
-                    "name": "edit",
-                    "arguments": {
-                        "path": "a.rs",
-                        "edits": [{"oldText": "old", "newText": "new\nline"}]
-                    }
-                },
-                {
-                    "type": "toolCall",
-                    "name": "write",
-                    "arguments": { "path": "b.rs", "content": "a\nb" }
-                },
-                {
-                    "type": "toolCall",
-                    "name": "read",
-                    "arguments": { "path": "c.rs" }
-                }
-            ]
-        });
-        assert_eq!(diff_from_message(&message), (4, 1));
-    }
-
-    #[test]
-    fn diff_from_message_unwraps_nested_message() {
-        let value = json!({
-            "message": {
-                "content": [{
-                    "type": "tool_call",
-                    "name": "write",
-                    "arguments": { "content": "hi" }
-                }]
-            }
-        });
-        assert_eq!(diff_from_message(&value), (1, 0));
     }
 
     /// The card used to count a turn's `edit` / `write` calls, so a turn that
@@ -6841,5 +6935,20 @@ mod debug_tests {
             second.as_secs_f64() * 1000.,
         );
         assert_eq!(t.messages.borrow().len(), rows);
+    }
+
+    /// The sidebar's stand-in title is what the person wrote, not the line
+    /// that tells the model how to answer a review.
+    #[test]
+    fn the_first_prompt_of_a_review_previews_its_typed_text() {
+        let reply = crate::review_comments::Block::Reply {
+            thread: "r3f9aa1".into(),
+            body: "Still flickers.".into(),
+        };
+        let sent = crate::review_comments::format::fold("Fix these.", &[reply]);
+        let mut t = Transcript::new();
+        t.load_from(&serde_json::json!({"messages": [{"role": "user", "content": sent}]}));
+        assert_eq!(t.first_user_message().as_deref(), Some("Fix these."));
+        assert_eq!(t.user_turn_texts(), [sent], "the full text stays");
     }
 }

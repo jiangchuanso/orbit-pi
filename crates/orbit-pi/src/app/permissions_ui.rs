@@ -27,7 +27,7 @@ use crate::computer_permissions::{ComputerPermissions, DevicePermissions};
 use crate::permissions::{Action, Rule, Rules, Scope, Target};
 use crate::theme::tokens::{ButtonSize, DynamicSpacing, Radius, TextSize};
 use crate::ui::button::{Button, ButtonVariant};
-use crate::ui::button::{ButtonGroup, SegmentFill};
+use crate::ui::button::{ButtonGroup};
 use crate::ui::chip::{ChipButton, ChipStyle};
 use crate::ui::field::TextField;
 
@@ -38,6 +38,9 @@ pub(super) enum ComputerChange {
     Blocked(&'static str, bool),
     /// An autonomous capability (`computer_permissions::CAPS`) on or off.
     Autonomous(&'static str, bool),
+    /// The chat's card: App control on, and computer use with it if that is
+    /// off too.
+    AppControlOn,
 }
 
 /// What a Settings change turns off. Each flag ends that capability's grants
@@ -216,6 +219,8 @@ impl OrbitApp {
     /// Re-read the rules and the agents a scope can name. Called when the page
     /// opens, so a hand-edited file or a new agent shows up without a restart.
     pub(super) fn refresh_permissions(&mut self, cx: &mut Context<Self>) {
+        self.sandbox_on = crate::sandbox::enabled();
+        self.refresh_sandbox_saved(cx);
         self.update_computer_permissions(ComputerChange::Reload, cx);
         self.permission_rules = Rules::load();
         self.permission_agents = crate::subagent_file::discover()
@@ -258,6 +263,9 @@ impl OrbitApp {
         cx: &mut Context<Self>,
     ) {
         if self.computer_permissions_busy || !self.can_manage_computer_use() {
+            // A chat is waiting on this one: do it when the current write is
+            // done, rather than drop it like a repeated press in Settings.
+            self.app_control_wanted |= change == ComputerChange::AppControlOn;
             return;
         }
         // Turning a capability off ends it now in every session that holds
@@ -278,10 +286,18 @@ impl OrbitApp {
             return;
         }
         let helper = self.extensions.computer_use_helper().map(Path::to_owned);
-        if matches!(change, ComputerChange::Enabled(true)) && helper.is_none() {
+        let turns_on = matches!(
+            change,
+            ComputerChange::Enabled(true) | ComputerChange::AppControlOn
+        );
+        if turns_on && helper.is_none() {
+            #[cfg(target_os = "macos")]
+            if change == ComputerChange::AppControlOn {
+                self.app_control_changed();
+            }
             return;
         }
-        if matches!(change, ComputerChange::Enabled(_)) {
+        if turns_on || matches!(change, ComputerChange::Enabled(_)) {
             self.computer_grants.invalidate();
         }
         self.computer_permissions_busy = true;
@@ -300,11 +316,14 @@ impl OrbitApp {
                                 policy.set_autonomous(cap, on)?
                             }
                             ComputerChange::Enabled(false) => policy.set_enabled(false)?,
-                            ComputerChange::Enabled(true) => {
+                            ComputerChange::Enabled(true) | ComputerChange::AppControlOn => {
                                 // Older helpers only support the four operations. Never opt in
                                 // until a real, nonprompting status report proves compatibility.
                                 probe = helper.as_deref().map(DevicePermissions::check);
                                 if matches!(probe, Some(Ok(_))) {
+                                    if change == ComputerChange::AppControlOn {
+                                        policy.set_autonomous("app", true)?;
+                                    }
                                     policy.set_enabled(true)?;
                                 }
                             }
@@ -336,15 +355,32 @@ impl OrbitApp {
     ) {
         let enabled = policy.as_ref().is_ok_and(ComputerPermissions::enabled);
         let request =
-            matches!(change, ComputerChange::Enabled(true)) && matches!(probe, Some(Ok(_))) && enabled;
+            matches!(change, ComputerChange::Enabled(true) | ComputerChange::AppControlOn)
+                && matches!(probe, Some(Ok(_)))
+                && enabled;
         if probe.is_some() {
             self.computer_grants.report = probe;
         } else if matches!(change, ComputerChange::Reload) && !enabled {
             self.computer_grants.invalidate();
         }
         let saved = policy.is_ok();
+        let app_control = policy
+            .as_ref()
+            .is_ok_and(|policy| policy.enabled() && policy.autonomous_enabled("app"));
         self.computer_permissions = Some(policy);
         self.computer_permissions_busy = false;
+        // A chat's card asked for this, or the person turned it on in
+        // Settings while the card was open.
+        if change == ComputerChange::AppControlOn && !app_control {
+            self.toast_error(tr!("computer_use.app_control_failed"));
+        }
+        #[cfg(target_os = "macos")]
+        if app_control || change == ComputerChange::AppControlOn {
+            self.app_control_changed();
+        }
+        if std::mem::take(&mut self.app_control_wanted) {
+            self.update_computer_permissions(ComputerChange::AppControlOn, cx);
+        }
         if saved {
             if let Some(off) = CapabilitiesOff::of(change) {
                 self.end_computer_capabilities(off);
@@ -569,6 +605,9 @@ impl OrbitApp {
         if self.active_grants_shown() {
             sections.push(self.active_grants_section(theme, this.clone()));
         }
+        if crate::sandbox::supported() && self.extensions.guard().is_some() {
+            sections.push(self.sandbox_section(theme, this.clone()));
+        }
         sections.push(self.permissions_baseline(theme, this.clone(), cx));
         sections.push(if self.access_mode == AccessMode::FullAccess {
             self.full_access_statement(theme)
@@ -576,6 +615,130 @@ impl OrbitApp {
             self.permissions_tools(theme, this)
         });
         sections
+    }
+
+    /// Flip the sandbox switch. The guard reads the file on every call, so what
+    /// could not be saved is not in force and the switch stays where it was.
+    pub(super) fn set_sandbox(&mut self, on: bool, cx: &mut Context<Self>) {
+        match crate::sandbox::set_enabled(on) {
+            Ok(()) => self.sandbox_on = on,
+            Err(error) => self.toast_error(tr!("sandbox.save_failed", error = error)),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_sandbox_saved(&mut self, cx: &mut Context<Self>) {
+        use crate::sandbox::SavedKind;
+        let saved = crate::sandbox::saved();
+        self.sandbox_saved_damaged = saved.damaged;
+        let sites = saved.sites.into_iter().map(|site| (SavedKind::Site, site));
+        let folders = saved.folders.into_iter().map(|folder| (SavedKind::Folder, folder));
+        self.sandbox_saved = sites
+            .chain(folders)
+            .map(|(kind, value)| (kind, value, cx.focus_handle()))
+            .collect();
+    }
+
+    /// Take back one site or folder. What could not be removed is still
+    /// allowed, so its row stays.
+    pub(super) fn forget_sandbox_saved(&mut self, kind: crate::sandbox::SavedKind, value: &str, cx: &mut Context<Self>) {
+        if let Err(error) = crate::sandbox::forget(kind, value) {
+            self.toast_error(tr!("sandbox.forget_failed", error = error));
+        }
+        self.refresh_sandbox_saved(cx);
+        cx.notify();
+    }
+
+    fn clear_sandbox_saved(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = crate::sandbox::forget_all() {
+            self.toast_error(tr!("sandbox.forget_failed", error = error));
+        }
+        self.refresh_sandbox_saved(cx);
+        cx.notify();
+    }
+
+    /// The sites and folders commands may always reach, each with Remove.
+    fn sandbox_saved_rows(&self, theme: Theme, this: &Entity<OrbitApp>) -> Vec<AnyElement> {
+        use crate::sandbox::SavedKind;
+        if self.sandbox_saved_damaged {
+            let view = this.clone();
+            let clear = Button::new("sandbox-clear", ButtonVariant::Secondary)
+                .size(ButtonSize::Large)
+                .label(tr!("sandbox.saved_reset"))
+                .focus(&self.sandbox_clear_focus)
+                .on_click(&theme, move |_, _, cx| {
+                    view.update(cx, |app, cx| app.clear_sandbox_saved(cx));
+                });
+            return vec![div()
+                .debug_selector(|| "sandbox-saved-damaged".into())
+                .child(self.setting_row(
+                    theme,
+                    &tr!("sandbox.saved"),
+                    Some(&tr!("sandbox.saved_damaged")),
+                    None,
+                    Some(clear.into_any_element()),
+                ))
+                .into_any_element()];
+        }
+        if self.sandbox_saved.is_empty() {
+            return if self.sandbox_on {
+                vec![div()
+                    .debug_selector(|| "sandbox-saved-none".into())
+                    .child(note_row(&tr!("sandbox.saved_none"), theme.text_muted, theme))
+                    .into_any_element()]
+            } else {
+                Vec::new()
+            };
+        }
+        self.sandbox_saved
+            .iter()
+            .enumerate()
+            .map(|(ix, (kind, value, focus))| {
+                let (kind, view, target) = (*kind, this.clone(), value.clone());
+                let remove = Button::new(format!("sandbox-forget-{ix}"), ButtonVariant::Secondary)
+                    .size(ButtonSize::Large)
+                    .label(tr!("sandbox.forget"))
+                    .tip(tr!("sandbox.forget_name", name = value.clone()))
+                    .focus(focus)
+                    .on_click(&theme, move |_, _, cx| {
+                        view.update(cx, |app, cx| app.forget_sandbox_saved(kind, &target, cx));
+                    });
+                let what = match kind {
+                    SavedKind::Site => tr!("sandbox.saved_site"),
+                    SavedKind::Folder => tr!("sandbox.saved_folder"),
+                };
+                div()
+                    .debug_selector(move || format!("sandbox-saved-{ix}"))
+                    .child(self.setting_row(theme, value, Some(&what), None, Some(remove.into_any_element())))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn sandbox_section(&self, theme: Theme, this: Entity<OrbitApp>) -> AnyElement {
+        let saved = self.sandbox_saved_rows(theme, &this);
+        let on = self.sandbox_on;
+        let title = tr!("sandbox.switch");
+        let control = crate::ui::switch::switch("sandbox", title.clone(), on, &theme, move |_, cx| {
+            this.update(cx, |app, cx| app.set_sandbox(!on, cx));
+        });
+        self.settings_section_desc(
+            theme,
+            &tr!("sandbox.title"),
+            Some(&tr!("sandbox.limits")),
+            std::iter::once(div()
+                .debug_selector(|| "sandbox-row".into())
+                .child(self.setting_row(
+                    theme,
+                    &title,
+                    Some(&tr!("sandbox.description")),
+                    None,
+                    Some(control),
+                ))
+                .into_any_element())
+            .chain(saved)
+            .collect(),
+        )
     }
 
     pub(super) fn computer_use_section(
@@ -605,6 +768,7 @@ impl OrbitApp {
                     let view = this.clone();
                     let control = crate::ui::switch::switch(
                         "computer-use-master",
+                        tr!("permissions.computer_enable"),
                         enabled,
                         &theme,
                         move |_, cx| {
@@ -705,6 +869,7 @@ impl OrbitApp {
         };
         let switch = crate::ui::switch::switch(
             format!("computer-permission-{op}"),
+            op,
             !blocked,
             &theme,
             move |_, cx| {
@@ -738,7 +903,7 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         on: bool,
     ) -> AnyElement {
-        let control = crate::ui::switch::switch("computer-use-app-control", on, &theme, move |_, cx| {
+        let control = crate::ui::switch::switch("computer-use-app-control", tr!("permissions.computer_app_control"), on, &theme, move |_, cx| {
             this.update(cx, |app, cx| {
                 app.update_computer_permissions(ComputerChange::Autonomous("app", !on), cx);
             });
@@ -763,7 +928,7 @@ impl OrbitApp {
         description: &str,
         on: bool,
     ) -> AnyElement {
-        let control = crate::ui::switch::switch(id, on, &theme, move |_, cx| {
+        let control = crate::ui::switch::switch(id, title.to_string(), on, &theme, move |_, cx| {
             this.update(cx, |app, cx| {
                 app.update_computer_permissions(ComputerChange::Autonomous(cap, !on), cx);
             });
@@ -833,6 +998,7 @@ impl OrbitApp {
             // Request permissions has nothing to ask while nothing is missing.
             let disabled = busy || (request && !status.partial);
             let mut button = Button::new(id, ButtonVariant::Secondary)
+                .size(ButtonSize::Large)
                 .label(label)
                 .disabled(disabled);
             if !disabled {
@@ -865,7 +1031,11 @@ impl OrbitApp {
             vec![self.setting_row(
                 theme,
                 &tr!("permissions.full_access_row"),
-                Some(&tr!("permissions.full_access_row_description")),
+                Some(&if self.sandbox_active() {
+                    tr!("sandbox.full_access_row_description")
+                } else {
+                    tr!("permissions.full_access_row_description")
+                }),
                 None,
                 None,
             )],
@@ -901,7 +1071,7 @@ impl OrbitApp {
             vec![self.setting_row(
                 theme,
                 &tr!("permissions.access_mode"),
-                Some(&self.access_mode.description()),
+                Some(&self.access_mode.description_in(self.sandbox_active())),
                 None,
                 Some(control),
             )],
@@ -955,7 +1125,8 @@ impl OrbitApp {
                 let label = Self::scope_label(&scope);
                 let click_scope = scope.clone();
                 let this = this.clone();
-                ChipButton::new(format!("permissions-scope-{ix}"), ChipStyle::Outlined { inset: false })
+                ChipButton::new(format!("permissions-scope-{ix}"), ChipStyle::Select)
+                    .size(ButtonSize::Large)
                     .selector(format!("permissions-scope-{ix}"))
                     .label(label)
                     .selected(selected)
@@ -1216,7 +1387,7 @@ impl OrbitApp {
                         }
                     }),
             )
-            .child(TextField::new(editor.pattern.clone(), theme.background).render(&theme))
+            .child(TextField::new(editor.pattern.clone()).render(&theme))
             .child(
                 div()
                     .w_full()
@@ -1313,7 +1484,7 @@ where
             }),
         )
     }));
-    let mut group = ButtonGroup::new(SegmentFill::Active);
+    let mut group = ButtonGroup::new().size(crate::theme::tokens::ButtonSize::Large);
     for (ix, (choice, label)) in choices.into_iter().enumerate() {
         let pick = on_pick.clone();
         let id = format!("{id}-{ix}");
@@ -1349,6 +1520,7 @@ fn primary_button(
     theme: Theme,
 ) -> crate::motion::Hovered<gpui::Stateful<gpui::Div>> {
     Button::new(id, ButtonVariant::Primary)
+        .size(ButtonSize::Large)
         .label(label.to_string())
         .render(&theme)
         .rounded(Radius::Medium.px(&theme))

@@ -13,6 +13,7 @@
 //! leaves every key it does not own byte-for-byte.
 
 use super::*;
+use crate::ui::field::page_search_field;
 use crate::subagent_file::{self, Agent, Source, Tier};
 use crate::subagents;
 use crate::theme::tokens::{
@@ -21,12 +22,10 @@ use crate::theme::tokens::{
 use crate::ui::chip::{ChipButton, ChipStyle};
 use crate::ui::banner::{truncated_line, Banner, BannerTone};
 use crate::ui::button::{Button, ButtonVariant, IconButton, LinkButton};
-use crate::ui::button::{ButtonGroup, SegmentFill};
-use crate::ui::field::search_field;
+use crate::ui::button::{ButtonGroup};
 use crate::ui::field::{FormRow, TextField};
 use crate::ui::prelude::*;
-use crate::ui::style::text::{section_count, section_label};
-use crate::ui::style::surface::SurfaceExt;
+use crate::ui::style::text::section_count;
 
 /// One Skills-page-style dispatch point for every Subagents control.
 #[derive(Clone)]
@@ -66,6 +65,8 @@ pub(super) enum SubagentAction {
     QuickOpen,
     OpenWorktrees,
     OpenFile(PathBuf, String),
+    /// A clicked notification's session, by its file.
+    OpenNotifiedSession(PathBuf),
     NewSession,
     NewSessionInWorkspace(PathBuf),
     NewGithubTask(PathBuf, String),
@@ -158,19 +159,18 @@ impl OrbitApp {
                 self.subagent_inactive_banner(theme, this.clone()),
                 |page, banner| page.child(banner),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .child(self.subagents_list(theme, this.clone(), cx))
-                    .child(if self.subagent_limits_visible() {
-                        self.subagent_limits_detail(theme, this)
-                    } else {
-                        self.subagent_detail(theme, this, cx)
-                    }),
-            )
+            .child(self.settings_columns(
+                self.subagents_list(theme, this.clone(), cx),
+                if self.subagent_limits_visible() {
+                    self.subagent_limits_detail(theme, this.clone())
+                } else {
+                    self.subagent_detail(theme, this.clone(), cx)
+                },
+                tr!("settings.subagents"),
+                self.subagent_discard_pending.is_some(),
+                theme,
+                this,
+            ))
             .into_any_element()
     }
 
@@ -244,9 +244,8 @@ impl OrbitApp {
         };
         let filtered: Vec<&Agent> = self.subagents.iter().filter(matches).collect();
 
-        let search = search_field(self.subagents_filter.clone(), &theme)
+        let search = page_search_field(self.subagents_filter.clone(), &theme)
             .mx(DynamicSpacing::Base12.px(&theme))
-            .mt(DynamicSpacing::Base12.px(&theme))
             .mb(DynamicSpacing::Base08.px(&theme));
 
         let mut list = div()
@@ -275,7 +274,7 @@ impl OrbitApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(section_label(
+                    .child(super::skills_ui::list_group_title(
                         match source {
                             Source::Builtin => tr!("subagents_ui.built_in"),
                             Source::User => tr!("subagents_ui.your_agents"),
@@ -315,13 +314,8 @@ impl OrbitApp {
         let new_agent = {
             let this = this.clone();
             Button::keyed(ElementId::Name("subagents-new".into()), ButtonVariant::Secondary)
-.size(ButtonSize::Medium)
-.render(&theme)
-            .child(icon(
-                "icons/plus.svg",
-                ButtonSize::Medium.icon_size().px(&theme),
-                theme.text_secondary,
-            ))
+                .size(ButtonSize::Large)
+                .render(&theme)
             .child(div().child(tr!("subagents_ui.new_agent")))
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                 this.update(cx, |app, cx| {
@@ -339,8 +333,7 @@ impl OrbitApp {
             .border_color(theme.hairline())
             .flex()
             .flex_col()
-            .gap(DynamicSpacing::Base06.px(&theme))
-            .child(new_agent);
+            .gap(DynamicSpacing::Base06.px(&theme));
         if let Some(undo) = &self.subagent_undo {
             let this = this.clone();
             footer = footer.child(
@@ -393,23 +386,13 @@ impl OrbitApp {
                 )),
         );
 
-        div()
-            .w(px(320.))
-            .h_full()
-            .flex_shrink_0()
-            // The Settings nav's twin: translucent and frosted over a
-            // full-window wallpaper, the palette's surface otherwise.
-            .bg(theme.panel_fill(theme.surface))
-            .frosted_pane(&theme.for_page())
-            // The column runs the Settings card's full height, so it owns the
-            // card's left corners: GPUI clips the card to a rectangle, and a
-            // square fill (frosted over a wallpaper) printed over the curve.
-            // Concentric with the card's outline (D31).
-            .rounded_l(crate::ui::style::surface::inspector_inner_radius(&theme))
-            .border_r_1()
-            .border_color(theme.hairline())
-            .flex()
-            .flex_col()
+        self.settings_list_pane(&theme)
+            .child(self.settings_list_title(
+                super::skills_ui::pane_title(tr!("settings.subagents"), None, &theme)
+                    .pr(DynamicSpacing::Base12.px(&theme))
+                    .child(div().flex_1())
+                    .child(new_agent),
+            ))
             .child(search)
             .child(self.subagent_limits_row(theme, this))
             .child(
@@ -468,16 +451,7 @@ impl OrbitApp {
                 }
             })
             .child(
-                div()
-                    .size(px(26.))
-                    .flex_none()
-                    .rounded(Radius::Medium.px(&theme))
-                    .bg(theme.control_face(theme.surface_elevated))
-                    .border_1()
-                    .border_color(theme.hairline())
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                super::skills_ui::mark_slot(&theme)
                     .child(icon(
                         "icons/task.svg",
                         IconSize::Medium.px(&theme),
@@ -718,7 +692,7 @@ impl OrbitApp {
         }
 
         let switch_this = this.clone();
-        let enabled_switch = switch("subagent-enabled", enabled, &theme, move |_, cx| {
+        let enabled_switch = switch("subagent-enabled", tr!("subagents_ui.enabled"), enabled, &theme, move |_, cx| {
             switch_this.update(cx, |app, cx| {
                 app.apply_subagent_action(SubagentAction::ToggleEnabled, cx)
             });
@@ -763,7 +737,8 @@ impl OrbitApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    // Room for a name, or the actions wrap under it.
+                    .min_w(theme.ui_px(120.))
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -1208,7 +1183,7 @@ impl OrbitApp {
             "ask" => tr!("subagents_ui.mode_ask_hint"),
             _ => tr!("subagents_ui.mode_inherit_hint"),
         };
-        let mut segments = ButtonGroup::new(SegmentFill::Selected);
+        let mut segments = ButtonGroup::new().size(ButtonSize::Large);
         for (index, mode) in modes.into_iter().enumerate() {
             let this = this.clone();
             let label = match mode {
@@ -1311,9 +1286,7 @@ impl OrbitApp {
             // model chip beside the hint would squeeze the hint to nothing in
             // the detail column at the minimum window size.
             .child(
-                input_label(tr!("subagents_ui.model"), theme)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.text_secondary),
+                input_label(tr!("subagents_ui.model"), theme),
             )
             .child(self.select_control(
                 "subagent-model-select",
@@ -1422,7 +1395,7 @@ impl OrbitApp {
             .flex()
             .flex_col()
             .gap(input::gap(theme))
-            .child(TextField::new(editor.prompt.clone(), theme.background).render(theme))
+            .child(TextField::new(editor.prompt.clone()).render(theme))
             .child(
                 div()
                     .text_size(TextSize::XSmall.px(theme))
@@ -1640,16 +1613,7 @@ impl OrbitApp {
                 });
             })
             .child(
-                div()
-                    .size(px(26.))
-                    .flex_none()
-                    .rounded(Radius::Medium.px(&theme))
-                    .bg(theme.control_face(theme.surface_elevated))
-                    .border_1()
-                    .border_color(theme.hairline())
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                super::skills_ui::mark_slot(&theme)
                     .child(icon(
                         "icons/settings.svg",
                         IconSize::Medium.px(&theme),
@@ -1773,7 +1737,7 @@ impl OrbitApp {
                 theme,
                 tr!("subagents_ui.limit_enabled"),
                 Some(tr!("subagents_ui.limit_enabled_hint")),
-                switch("subagents-master-enabled", enabled, theme, move |_, cx| {
+                switch("subagents-master-enabled", tr!("subagents_ui.limit_enabled"), enabled, theme, move |_, cx| {
                     enabled_this.update(cx, |app, cx| {
                         app.apply_subagent_action(SubagentAction::SetSubagentsEnabled(!enabled), cx)
                     });
@@ -1873,7 +1837,12 @@ impl OrbitApp {
             .px(DynamicSpacing::Base16.px(theme))
             .py(DynamicSpacing::Base12.px(theme))
             .child(
-                FormRow::new(label, TextField::new(input, theme.background).render(theme))
+                FormRow::new(
+                    label,
+                    TextField::new(input)
+                        .invalid(hint_color == theme.error)
+                        .render(theme),
+                )
                     .help(help)
                     .render(theme),
             )
@@ -1902,7 +1871,7 @@ impl OrbitApp {
     ) -> AnyElement {
         let id = format!("subagent-tool-{tool}");
         let toggle = tool.clone();
-        ChipButton::new(id, ChipStyle::Outlined { inset: false })
+        ChipButton::new(id, ChipStyle::Select)
             .size(ButtonSize::Default)
             .label(tool)
             .mono()
@@ -1933,7 +1902,7 @@ impl OrbitApp {
             crate::model_selector::thinking_display(&level)
         };
         let action = SubagentAction::SetThinking(level.clone());
-        ChipButton::new(id, ChipStyle::Outlined { inset: false })
+        ChipButton::new(id, ChipStyle::Select)
             .size(ButtonSize::Default)
             .label(label)
             .selected(active)
@@ -1966,12 +1935,12 @@ impl OrbitApp {
             self.subagent_step_button(format!("{id}-plus"), true, value < max, theme, this, limit);
         div()
             .id(ElementId::Name(id.into()))
-            .h(ButtonSize::Medium.height(&theme))
+            .h(ButtonSize::Large.height(&theme))
             .flex()
             .items_center()
             .border_1()
             .border_color(theme.hairline())
-            .rounded(button::radius(ButtonSize::Medium).px(&theme))
+            .rounded(button::radius(ButtonSize::Large).px(&theme))
             .raised(theme.control_face(theme.surface_elevated), &theme)
             .child(minus)
             .child(
@@ -2003,9 +1972,14 @@ impl OrbitApp {
             "icons/minus.svg"
         };
         IconButton::new(ElementId::Name(id.into()), glyph)
-            .size(ButtonSize::Medium)
+            .size(ButtonSize::Large)
             .ink(theme.text_secondary)
             .disabled(!enabled)
+            .tip(if plus {
+                tr!("common.increase")
+            } else {
+                tr!("common.decrease")
+            })
             .on_mouse_up(&theme, move |_, _, cx| {
                 let delta = if plus { 1 } else { -1 };
                 this.update(cx, |app, cx| {
@@ -2059,7 +2033,7 @@ impl OrbitApp {
             label,
             None,
             false,
-            ButtonVariant::Danger,
+            ButtonVariant::QuietDestructive,
             theme,
             this,
             action,
@@ -2078,7 +2052,7 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         action: SubagentAction,
     ) -> AnyElement {
-        let button = Button::new(id, kind).label(label).disabled(disabled);
+        let button = Button::new(id, kind).size(ButtonSize::Large).label(label).disabled(disabled);
         let button = match tip {
             Some(tip) => button.tip(tip),
             None => button,
@@ -2164,7 +2138,7 @@ impl OrbitApp {
     }
 
     /// Build the editor from the selected agent (or an empty new-agent draft).
-    fn rebuild_subagent_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rebuild_subagent_editor(&mut self, cx: &mut Context<Self>) {
         let Some(agent) = self.selected_agent() else {
             self.subagent_editor = None;
             return;
@@ -2399,6 +2373,17 @@ impl OrbitApp {
 
     /// Single dispatch point for every Subagents-page control.
     pub(super) fn apply_subagent_action(&mut self, action: SubagentAction, cx: &mut Context<Self>) {
+        // Picking something in the list is asking to see it, even when it is
+        // already the one selected.
+        if matches!(
+            action,
+            SubagentAction::Select(_)
+                | SubagentAction::New
+                | SubagentAction::Duplicate
+                | SubagentAction::ShowLimits
+        ) {
+            self.settings_detail_open = true;
+        }
         // From the limits page, the open agent's row returns to its form as
         // it was left: nothing is rebuilt, so nothing typed is lost.
         if let SubagentAction::Select(name) = &action {
@@ -2470,6 +2455,10 @@ impl OrbitApp {
             SubagentAction::OpenWorktrees => {
                 self.close_settings_unchecked(cx);
                 self.open_worktrees(cx);
+            }
+            SubagentAction::OpenNotifiedSession(path) => {
+                self.close_settings_unchecked(cx);
+                self.activate_session_from_notification(path, cx);
             }
             SubagentAction::OpenFile(path, display) => {
                 self.close_settings_unchecked(cx);
@@ -2737,6 +2726,7 @@ impl OrbitApp {
             self.subagent_error = Some(error.to_string());
             return;
         }
+        self.settings_detail_open = false;
         self.subagent_undo = Some(SubagentUndo {
             path,
             bytes,
@@ -2807,7 +2797,7 @@ pub(super) struct SubagentUndo {
 /// else a file declares is shown as-is and preserved.
 /// The widest the detail form grows. Past this, a label and its control sit
 /// too far apart to read as one row on a wide window.
-const DETAIL_MAX_W: f32 = 760.;
+const DETAIL_MAX_W: f32 = super::settings::SETTINGS_MAX_W;
 
 /// The detail pane's scrolling body. The scroll container needs a definite
 /// width (`w_full`): without it the `w_full` boards inside resolve against

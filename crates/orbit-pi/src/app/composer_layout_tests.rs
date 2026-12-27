@@ -55,7 +55,7 @@ fn send_stays_inside_the_composer_with_long_model_names(cx: &mut gpui::TestAppCo
         let thinking = cx.debug_bounds("thinking-chip").expect("thinking");
         let access = cx.debug_bounds("access-chip").expect("access control");
         let workflow = cx.debug_bounds("workflow-chip").expect("workflow control");
-        let inset = crate::theme::tokens::DynamicSpacing::Base16.px(&theme);
+        let inset = crate::theme::tokens::DynamicSpacing::Base12.px(&theme);
         assert!(send.left() >= card.left() && send.right() <= card.right() - inset + px(1.),
             "send escapes composer at font {font_size}, density {density}, width {width}, session {session}: {send:?} vs {card:?}");
         assert!(
@@ -82,8 +82,12 @@ fn send_stays_inside_the_composer_with_long_model_names(cx: &mut gpui::TestAppCo
         }
         if !session && width == 520. && font_size == 14. {
             assert!(
-                workflow.bottom() <= model.top(),
-                "compact controls wrap to two rows"
+                (workflow.center().y - model.center().y).abs() <= px(1.),
+                "narrow, the icons still share the send row"
+            );
+            assert!(
+                access.size.width <= px(48.) && workflow.size.width <= px(64.),
+                "narrow, the modes are icons alone: {access:?} {workflow:?}"
             );
         }
     }
@@ -135,7 +139,7 @@ fn wide_composer_keeps_the_mode_controls_on_one_line(cx: &mut gpui::TestAppConte
     }
 }
 
-/// Both mode controls remain clickable after the toolbar wraps.
+/// Both mode controls remain clickable as icons alone.
 #[gpui::test]
 fn narrow_composer_mode_controls_open_their_menus(cx: &mut gpui::TestAppContext) {
     use crate::theme::{Theme, ThemeId};
@@ -155,6 +159,9 @@ fn narrow_composer_mode_controls_open_their_menus(cx: &mut gpui::TestAppContext)
             app.access_mode = AccessMode::FullAccess;
         });
     });
+    // The sidebar's slide moves the column under it, and these targets are one
+    // icon wide: start with it at rest.
+    crate::motion::panel::settle(crate::motion::panel::SIDEBAR, false);
     let draw = |cx: &mut gpui::VisualTestContext| {
         let _ = cx.draw(
             point(px(0.), px(0.)),
@@ -183,6 +190,13 @@ fn narrow_composer_mode_controls_open_their_menus(cx: &mut gpui::TestAppContext)
     }));
 }
 
+/// The context row's trailing inset, where its last readout ends.
+fn context_row_inset(cx: &mut gpui::VisualTestContext) -> Pixels {
+    use crate::theme::tokens::DynamicSpacing;
+    let theme = cx.update(|_, cx| *crate::theme::get(cx));
+    DynamicSpacing::Base12.px(&theme) + DynamicSpacing::Base02.px(&theme)
+}
+
 struct ComposerStatusProbe {
     app: Entity<OrbitApp>,
     width: Pixels,
@@ -193,7 +207,7 @@ impl Render for ComposerStatusProbe {
         self.app.update(cx, |app, cx| {
             div()
                 .w(self.width)
-                .child(app.status_bar("orbit", false, cx))
+                .child(app.status_bar("orbit", None, false, *crate::theme::get(cx), cx))
         })
     }
 }
@@ -287,14 +301,17 @@ fn queue_bar_is_one_compact_grouped_surface(cx: &mut gpui::TestAppContext) {
     // The clear control is the header's one action, inset from the right.
     let clear = cx.debug_bounds("clear-queue").expect("clear button drawn");
     assert!(clear.center().y < one.top() + px(30.));
-    assert!((one.right() - px(12.) - clear.right()).abs() <= px(1.));
+    // The button's 24px target reaches 3px past the 18px it lays out as.
+    assert!((one.right() - px(12.) - clear.right()).abs() <= px(4.));
 
     // The row's own actions sit on the row, at its right edge.
     let edit = cx
         .debug_bounds("queue-row-0-edit")
         .expect("edit control drawn");
     assert!(edit.center().y > one.top() + px(30.), "below the header");
-    assert!((one.right() - px(12.) - edit.right()).abs() <= px(30.));
+    let remove = cx.debug_bounds("queue-row-0-remove").expect("remove control drawn");
+    assert!((one.right() - px(12.) - remove.right()).abs() <= px(4.), "remove ends the row");
+    assert!(edit.right() < remove.left(), "edit leads the row's actions");
     // A follow-up can always jump the queue, whatever its position.
     assert!(
         cx.debug_bounds("queue-row-0-send-now").is_some(),
@@ -452,8 +469,9 @@ fn sending_hints_match_footer_metrics_and_share_the_context_row(cx: &mut gpui::T
             let keys = cx
                 .debug_bounds("composer-hint-keys")
                 .expect("hint shortcut laid out");
-            let label_size = button::label_size(ButtonSize::Default).px(&theme);
-            let key_size = ButtonSize::Compact.height(&theme);
+            let label_size = button::label_size(ButtonSize::Default).px(&theme)
+                * crate::theme::tokens::LABEL_LINE_HEIGHT;
+            let key_size = theme.ui_px(20.);
 
             // GPUI rounds layout to whole pixels, including scaled UI sizes.
             assert!((label.size.height - label_size).abs() <= px(1.));
@@ -462,7 +480,7 @@ fn sending_hints_match_footer_metrics_and_share_the_context_row(cx: &mut gpui::T
             assert!(hints.size.width > px(0.));
             assert!(hints.right() < indicator.left());
             assert!((hints.center().y - indicator.center().y).abs() <= px(1.));
-            assert_eq!(indicator.right(), width);
+            assert_eq!(indicator.right(), width - context_row_inset(cx));
         }
     }
 }
@@ -516,7 +534,7 @@ fn an_idle_status_row_keeps_the_send_hints_out_of_the_chrome(cx: &mut gpui::Test
             let indicator = cx
                 .debug_bounds("composer-context-indicator")
                 .expect("context indicator laid out");
-            assert_eq!(indicator.right(), width);
+            assert_eq!(indicator.right(), width - context_row_inset(cx));
         }
     }
 }
@@ -728,7 +746,7 @@ fn an_edited_row_holds_its_inline_field(cx: &mut gpui::TestAppContext) {
         .debug_bounds("queue-row-0-edit-cancel")
         .expect("cancel drawn");
     assert!(cancel.left() > save.left(), "cancel follows save");
-    assert!((edited.right() - px(12.) - cancel.right()).abs() <= px(1.));
+    assert!((edited.right() - px(12.) - cancel.right()).abs() <= px(4.));
 }
 
 struct WidgetsProbe {
@@ -1005,4 +1023,330 @@ fn the_queue_tray_is_layered_onto_the_composer(cx: &mut gpui::TestAppContext) {
         assert!(near(card.left(), composer.left()) && near(card.right(), composer.right()));
         assert!(card.bottom() > next && card.bottom() <= next + radius + px(1.5));
     }
+}
+
+/// What runs outside the sandbox is approved by reading it, so the bar shows
+/// all of it, and scrolls when that is long.
+#[gpui::test]
+fn a_command_leaving_the_sandbox_is_shown_whole(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    cx.update(|cx| {
+        let mut theme = Theme::for_id(ThemeId::Orbit);
+        theme.ui.motion = crate::theme::MotionPreference::Reduced;
+        cx.set_global(theme);
+    });
+    let (app, cx) = cx.add_window_view(|_, cx| OrbitApp::new(cx));
+    let size = gpui::size(px(1000.), px(720.));
+    cx.simulate_resize(size);
+    let mut hidden = px(0.);
+    let mut draw = |tool: &str, detail: String| {
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                for dependency in &mut app.deps {
+                    dependency.installed = true;
+                }
+                app.setup_open = false;
+                app.layout_restored = true;
+                app.approval = Some(crate::dialog::ApprovalRequest {
+                    id: "fixture".into(),
+                    tool: tool.into(),
+                    detail,
+                    options: vec!["Allow once".into(), "Deny".into()],
+                });
+            });
+        });
+        let _ = cx.draw(point(px(0.), px(0.)), size, |_, _| app.clone().into_element());
+        let bar = cx.debug_bounds("approval-bar").expect("approval drawn");
+        let detail = cx.debug_bounds("approval-detail").expect("detail drawn");
+        let composer = cx.debug_bounds("composer-box").expect("composer drawn");
+        assert!(bar.contains(&detail.origin) && detail.bottom() <= bar.bottom());
+        assert!(detail.right() <= bar.right() && bar.bottom() <= composer.top());
+        // What the scroll thumb is drawn from.
+        hidden = cx.update(|_, cx| app.read(cx).approval_scroll.max_offset().y);
+        (bar.size.height, detail.size.height)
+    };
+    let (plain, one_line) = draw("bash", "x ".repeat(400));
+    let (_, short) = draw("sandbox-exit", "git push".into());
+    let (_, wrapped) = draw("sandbox-exit", "word ".repeat(60));
+    let (tall, longest) = draw("sandbox-exit", "word ".repeat(400));
+    let (_, unbroken) = draw("sandbox-exit", "x".repeat(300));
+    assert!(wrapped >= one_line * 2., "{wrapped:?} {one_line:?}");
+    assert!(unbroken >= one_line * 2., "{unbroken:?} {one_line:?}");
+    assert!(short < wrapped && wrapped < longest);
+    assert!(tall > plain && tall < px(260.), "{tall:?}");
+    draw("sandbox-exit", "word ".repeat(400));
+    assert!(hidden > px(0.), "the thumb shows that there is more");
+}
+
+/// A site's whole name and all four answers have to be seen to choose.
+#[gpui::test]
+fn a_site_question_fits_the_smallest_window(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    cx.update(|cx| {
+        let mut theme = Theme::for_id(ThemeId::Orbit);
+        theme.ui.motion = crate::theme::MotionPreference::Reduced;
+        cx.set_global(theme);
+    });
+    let (app, cx) = cx.add_window_view(|_, cx| OrbitApp::new(cx));
+    let size = gpui::size(px(720.), px(640.));
+    cx.simulate_resize(size);
+    let mut heights = Vec::new();
+    for site in ["a.com".to_string(), format!("{}.example.com", "x".repeat(60)), "y".repeat(250)] {
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                for dependency in &mut app.deps {
+                    dependency.installed = true;
+                }
+                app.setup_open = false;
+                app.layout_restored = true;
+                app.approval = None;
+                app.open_approval(
+                    crate::dialog::ApprovalRequest {
+                        id: "fixture".into(),
+                        tool: "sandbox-site".into(),
+                        detail: format!("{site} — npm install"),
+                        options: ["Allow once", "Allow for this chat", "Always allow", "Deny"]
+                            .map(String::from)
+                            .to_vec(),
+                    },
+                    cx,
+                );
+                assert_eq!(app.approval_highlight, 3, "a stray Enter denies");
+            });
+        });
+        let _ = cx.draw(point(px(0.), px(0.)), size, |_, _| app.clone().into_element());
+        let bar = cx.debug_bounds("approval-bar").expect("bar");
+        let composer = cx.debug_bounds("composer-box").expect("composer");
+        assert!(bar.top() >= px(0.) && bar.bottom() <= composer.top());
+        for part in [
+            "approval-heading",
+            "approval-detail",
+            "approval-warning",
+            "approval-option-0",
+            "approval-option-1",
+            "approval-option-2",
+            "approval-option-3",
+        ] {
+            let bounds = cx.debug_bounds(part).expect(part);
+            assert!(bounds.left() >= bar.left() && bounds.right() <= bar.right(), "{part} {bounds:?} {bar:?}");
+            assert!(bounds.top() >= bar.top() && bounds.bottom() <= bar.bottom(), "{part} {bounds:?} {bar:?}");
+        }
+        heights.push(cx.debug_bounds("approval-heading").unwrap().size.height);
+    }
+    assert!(heights[0] < heights[2], "a long name wraps instead of hiding: {heights:?}");
+}
+
+/// The guard takes a question back when its command is over.
+#[gpui::test]
+fn a_question_taken_back_closes_and_returns_the_keyboard(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+    let (app, cx) = cx.add_window_view(|_, cx| OrbitApp::new(cx));
+    let size = gpui::size(px(1000.), px(720.));
+    cx.simulate_resize(size);
+    let title = "[orbit-guard] sandbox-site\ta.com — curl a.com";
+    let mut say = |method: &str, value: serde_json::Value| {
+        cx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                for dependency in &mut app.deps {
+                    dependency.installed = true;
+                }
+                app.setup_open = false;
+                app.layout_restored = true;
+                app.handle_extension_ui_request("q".into(), method, &value, cx);
+            });
+        });
+        let _ = cx.draw(point(px(0.), px(0.)), size, |_, _| app.clone().into_element());
+        cx.update(|window, cx| {
+            let app = app.read(cx);
+            (app.approval.is_some(), app.approval_focus.is_focused(window))
+        })
+    };
+    let key = crate::dialog::WITHDRAWN_KEY;
+    assert_eq!(say("select", serde_json::json!({"title": title, "options": ["Allow once", "Deny"]})), (true, true));
+    let other = title.replace("a.com", "b.com");
+    assert_eq!(say("setStatus", serde_json::json!({"statusKey": key, "statusText": other})), (true, true));
+    assert_eq!(say("setStatus", serde_json::json!({"statusKey": key, "statusText": title})), (false, false));
+}
+
+/// The composer card with an OpenAI model on it, drawn at `width`.
+fn fast_mode_composer<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    width: f32,
+    model: (&str, &str),
+    on: bool,
+) -> (Entity<OrbitApp>, &'a mut gpui::VisualTestContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+    let (app, cx) = cx.add_window_view(|_, cx| OrbitApp::new(cx));
+    cx.simulate_resize(gpui::size(px(width), px(720.)));
+    cx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            for dependency in &mut app.deps {
+                dependency.installed = true;
+            }
+            app.setup_open = false;
+            app.layout_restored = true;
+            app.sidebar_visible = false;
+            app.current_workspace = Some(std::env::temp_dir());
+            app.extensions = BundledExtensions::with_fast_mode();
+            app.model_provider = model.0.into();
+            app.model_id = model.1.into();
+            app.model_label = "GPT-6.3 Astra with a long name".into();
+            app.available_thinking_levels = vec!["off".into(), "high".into()];
+            app.thinking_label = "high".into();
+            app.fast_mode = on;
+        });
+    });
+    crate::motion::panel::settle(crate::motion::panel::SIDEBAR, false);
+    draw_composer(cx, &app, width);
+    (app, cx)
+}
+
+fn draw_composer(cx: &mut gpui::VisualTestContext, app: &Entity<OrbitApp>, width: f32) {
+    let _ = cx.draw(
+        point(px(0.), px(0.)),
+        gpui::size(px(width), px(720.)),
+        |_, _| app.clone().into_element(),
+    );
+}
+
+/// The switch is offered only where it would do something, by one rule the
+/// palette row reads too.
+#[gpui::test]
+fn the_fast_mode_switch_shows_only_where_it_works(cx: &mut gpui::TestAppContext) {
+    for (provider, model, expected) in [
+        ("openai-codex", "gpt-6.2-sol", true),
+        ("openai-codex~work", "gpt-6.2-sol", true),
+        ("openai", "gpt-5.6-sol", true),
+        ("openai-codex", "gpt-5.6-sol", false),
+        ("openrouter", "gpt-6.2-sol", false),
+        ("claude-code", "claude-opus-5-6", false),
+    ] {
+        let (app, cx) = fast_mode_composer(cx, 1200., (provider, model), false);
+        let shown = cx.debug_bounds("fast-mode-chip").is_some();
+        assert_eq!(shown, expected, "{provider}/{model}");
+        app.update(cx, |app, _| {
+            assert_eq!(app.fast_rate().is_some(), expected);
+            // Without the extension nothing would ask for the tier.
+            app.extensions = BundledExtensions::default();
+            assert!(app.fast_rate().is_none());
+        });
+    }
+}
+
+#[gpui::test]
+fn the_fast_mode_switch_stays_in_the_composer(cx: &mut gpui::TestAppContext) {
+    for width in [1200., 960., 520., 400., 320.] {
+        for on in [false, true] {
+            let (_, cx) = fast_mode_composer(cx, width, ("openai-codex", "gpt-6.3-astra"), on);
+            let bounds = |cx: &mut gpui::VisualTestContext, name| cx.debug_bounds(name).expect(name);
+            let card = bounds(cx, "composer-box");
+            let model = bounds(cx, "model-chip");
+            let thinking = bounds(cx, "thinking-chip");
+            let fast = bounds(cx, "fast-mode-chip");
+            let send = bounds(cx, "send-btn");
+            assert!(
+                fast.right() <= model.left()
+                    && model.right() <= thinking.left()
+                    && thinking.right() <= send.left()
+                    && send.right() <= card.right(),
+                "width {width}, on {on}: {fast:?} {model:?} {thinking:?} {send:?} in {card:?}"
+            );
+            assert!((fast.center().y - thinking.center().y).abs() <= px(1.));
+            assert!(model.size.width > px(24.), "width {width}: {model:?}");
+        }
+    }
+}
+
+/// A new task has no session to save the choice under yet, so it waits for one,
+/// and the next new task does not inherit it.
+#[gpui::test]
+fn clicking_the_switch_turns_fast_mode_on_and_off(cx: &mut gpui::TestAppContext) {
+    let (app, cx) = fast_mode_composer(cx, 1200., ("openai-codex", "gpt-6.2-sol"), false);
+    let off = cx.debug_bounds("fast-mode-chip").expect("switch");
+    cx.simulate_mouse_move(off.center(), None, gpui::Modifiers::none());
+    draw_composer(cx, &app, 1200.);
+    cx.simulate_click(off.center(), gpui::Modifiers::none());
+    app.update(cx, |app, _| {
+        assert!(app.fast_mode && app.fast_pending);
+    });
+    draw_composer(cx, &app, 1200.);
+    let on = cx.debug_bounds("fast-mode-chip").expect("switch");
+    assert!(
+        (on.size.width - off.size.width).abs() <= px(1.),
+        "turning it on must not move the row: {off:?} {on:?}"
+    );
+    cx.simulate_click(on.center(), gpui::Modifiers::none());
+    app.update(cx, |app, _| {
+        assert!(!app.fast_mode && !app.fast_pending);
+    });
+}
+
+/// The extension reads the store on every request, so a change made outside
+/// this window has to show here: the switch never says off while requests are
+/// billed at the fast rate.
+#[gpui::test]
+fn the_switch_follows_a_change_made_outside_the_window(cx: &mut gpui::TestAppContext) {
+    const SESSION: &str = "fast-mode-changed-outside";
+    let (app, cx) = fast_mode_composer(cx, 1200., ("openai-codex", "gpt-6.2-sol"), false);
+    app.update(cx, |app, _| app.session_id = Some(SESSION.into()));
+    let save = |on| {
+        let saved = crate::fast_mode::save(SESSION, on).recv();
+        saved.expect("answers").expect("writes the store");
+    };
+    let stored = || crate::fast_mode::load(SESSION).recv().expect("answers");
+    // One heartbeat asks, the next takes the answer.
+    let look = |cx: &mut gpui::VisualTestContext| {
+        app.update(cx, |app, cx| {
+            app.read_fast_mode();
+            app.tick_fast_mode(cx);
+        });
+    };
+    for on in [true, false] {
+        save(on);
+        look(cx);
+        app.update(cx, |app, _| assert_eq!(app.fast_mode, on));
+        // It is not read again on every heartbeat, but it is a second later.
+        save(!on);
+        app.update(cx, |app, cx| {
+            app.tick_fast_mode(cx);
+            assert_eq!(app.fast_mode, on);
+            let read = app.fast_sync.as_mut().expect("the last look");
+            read.asked = read.asked.checked_sub(super::composer_ops::FAST_MODE_SYNC).unwrap();
+            app.tick_fast_mode(cx);
+            app.tick_fast_mode(cx);
+            assert_eq!(app.fast_mode, !on);
+        });
+    }
+
+    // A press while a read is under way wins over what that read finds.
+    save(false);
+    look(cx);
+    app.update(cx, |app, cx| {
+        app.read_fast_mode();
+        app.toggle_fast_mode(cx);
+        app.tick_fast_mode(cx);
+        app.tick_fast_mode(cx);
+        assert!(app.fast_mode);
+        assert!(app.fast_saves.is_empty() && app.toasts.is_empty());
+    });
+    assert!(stored());
+
+    // A save that failed is shown, and the switch goes back to what is sent.
+    app.update(cx, |app, cx| {
+        let (failed, waiting) = std::sync::mpsc::channel();
+        failed.send(Err("disk full".to_string())).unwrap();
+        app.fast_saves.push(waiting);
+        app.fast_mode = false;
+        app.read_fast_mode();
+        app.tick_fast_mode(cx);
+        assert_eq!(app.toasts.len(), 1);
+        assert!(app.fast_mode);
+    });
+    save(false);
 }

@@ -11,14 +11,14 @@ use std::sync::Arc;
 
 use gpui::{
     div, img, AnyElement, FontWeight, Hsla, ImageSource, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Styled, StyledImage,
+    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage,
 };
 
 use crate::theme::{
     self,
     tokens::{
-        context_menu, list_item, picker, BufferLineHeight, ButtonSize, DynamicSpacing, Radius,
-        TextSize,
+        context_menu, list_item, picker, popover, BufferLineHeight, ButtonSize, DynamicSpacing,
+        Radius, TextSize,
     },
     Theme,
 };
@@ -41,14 +41,14 @@ pub(crate) fn setting_row(
         .py(DynamicSpacing::Base12.px(&theme))
         .flex()
         .items_center()
-        .gap(DynamicSpacing::Base16.px(&theme))
+        .gap(DynamicSpacing::Base24.px(&theme))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(DynamicSpacing::Base03.px(&theme))
+                .gap(DynamicSpacing::Base02.px(&theme))
                 .child(
                     div()
                         .text_size(TextSize::Default.px(&theme))
@@ -60,7 +60,7 @@ pub(crate) fn setting_row(
                     div()
                         .min_w_0()
                         .text_size(TextSize::Default.px(&theme))
-                        .text_color(theme.text_secondary)
+                        .text_color(theme.text_muted)
                         // A long localized sentence wraps instead of running under the control.
                         .whitespace_normal()
                         .child(d.to_string())
@@ -85,7 +85,8 @@ pub(crate) fn setting_row(
 }
 
 /// One picker row, Zed's inset `ListItem` at `Sparse` spacing: Base04
-/// outside, Base06 inside, 4px above and below, 6px corners, and at least
+/// outside, Base06 inside, 4px above and below, corners concentric with the
+/// menu's (`popover::entry_radius`), and at least
 /// one Comfortable line of Default text (31px). A row with a secondary line
 /// grows to fit it (see `picker::two_line_entry_height`). Callers add the id,
 /// colors, hover, selection, and click handling.
@@ -94,7 +95,7 @@ pub(crate) fn picker_entry<E: Styled + InteractiveElement>(el: E, theme: &Theme)
         .mx(list_item::inset(theme))
         .px(list_item::padding_x(theme))
         .py(picker::ROW_SPACING.padding_y(theme))
-        .rounded(list_item::RADIUS.px(theme))
+        .rounded(popover::entry_radius(theme))
         .flex()
         .items_center()
         .gap(list_item::content_gap(theme))
@@ -481,7 +482,8 @@ pub(crate) fn list_row(
     theme: &Theme,
 ) -> AnyElement {
     crate::motion::hover(
-        row.cursor_pointer(),
+        row.cursor_pointer()
+            .aria_selected(state == RowState::Selected),
         name.into(),
         theme,
         crate::motion::Hover::over(state.rest_fill(theme), theme.hover_wash()),

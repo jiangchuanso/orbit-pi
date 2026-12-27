@@ -88,6 +88,9 @@ impl OrbitApp {
                 if let Some(pos) = self.queue.follow_up.iter().position(|t| *t == text) {
                     self.queue.follow_up.remove(pos);
                 }
+                // Its review comments come back by request id, for whichever
+                // message was refused (`on_review_message_answer`).
+                let (_, text) = crate::review_comments::format::split(&text);
                 if self.input.read(cx).text().trim().is_empty() {
                     self.input.update(cx, |input, cx| input.set_text(text, cx));
                 }
@@ -132,23 +135,6 @@ impl OrbitApp {
     /// that must recognise that command's own reply (a `prompt` and its
     /// `disposition`) keeps the id; everyone else drops it.
     pub(super) fn send_tracked(&mut self, body: CommandBody, label: &str) -> Option<String> {
-        if self.account_switching {
-            self.toast_warning(tr!("accounts.switch_in_progress"));
-            return None;
-        }
-        if self.remote.is_none()
-            && matches!(
-                &body,
-                CommandBody::Prompt { .. }
-                    | CommandBody::FollowUp { .. }
-                    | CommandBody::Steer { .. }
-            )
-        {
-            if let Err(error) = self.provider_accounts.routes() {
-                self.set_error_from("account_profiles", error.to_string());
-                return None;
-            }
-        }
         let Some(client) = self.client.as_ref() else {
             self.toast_warning(tr!("runtime.pi_not_running"));
             return None;
@@ -200,6 +186,12 @@ impl OrbitApp {
         self.new_task_request = None;
         self.clear_error_from("account_profiles");
         self.branch_recovery = None;
+        // Request ids start over with each process.
+        self.tree_moves = false;
+        self.tree_fetch_id = None;
+        self.tree_move = None;
+        self.model_switch = None;
+        self.html_exports.clear();
         self.runtime = RuntimeStatus {
             started_at: Some(Instant::now()),
             alive: true,
@@ -214,6 +206,8 @@ impl OrbitApp {
         self.context_stats_in_flight = None;
         self.context_stats_pending = false;
         self.reset_quota_entries();
+        self.hold_quota_entries();
+        self.forget_review_process();
         // Nothing is in flight in a process that just started, so a stop left
         // pending on the previous one must not escalate against this one.
         self.abort_sent_at = None;
@@ -257,6 +251,8 @@ impl OrbitApp {
         self.abort_requested = false;
         // The stop this clock belonged to has no process left to answer it.
         self.abort_sent_at = None;
+        // The user's command was this process's child.
+        self.shell = Default::default();
         // A prompt the departing process never answered cannot be recognised
         // later, and the next process starts its own id sequence.
         self.prompt_in_flight = None;
@@ -292,6 +288,7 @@ impl OrbitApp {
         // A `get_entries` still in flight dies with its process; without this the
         // poll would stay blocked forever on a response that can never arrive.
         self.quota_entries_inflight = false;
+        self.forget_review_process();
     }
 
     /// Forget the bridge cursor and schedule an immediate poll. Called when
@@ -302,8 +299,20 @@ impl OrbitApp {
     pub(super) fn reset_quota_entries(&mut self) {
         self.quota_entries_cursor = None;
         self.quota_entries_inflight = false;
+        self.quota_entries_log = None;
         self.quota_entries_bootstrap = QUOTA_ENTRY_BOOTSTRAP_POLLS;
         self.quota_entries_next_poll = Instant::now();
+        self.enter_session_modes();
+    }
+
+    /// Give `get_state` time to name the session before the first poll: the read
+    /// that follows it serves the poll as well.
+    pub(super) fn hold_quota_entries(&mut self) {
+        self.quota_entries_next_poll = Instant::now() + QUOTA_ENTRY_NAME_WAIT;
+    }
+
+    /// Load what Orbit keeps per session for the one that is open now.
+    fn enter_session_modes(&mut self) {
         if let Some(id) = self.session_id.clone() {
             match self.workflow_pending.take() {
                 Some(mode) => {
@@ -312,8 +321,26 @@ impl OrbitApp {
                 }
                 None => self.workflow_mode = crate::workflow::load_for(&id),
             }
+            self.fast_mode = std::mem::take(&mut self.fast_pending);
+            if self.fast_mode {
+                self.save_fast_mode(&id, true);
+            } else {
+                self.fast_known = false;
+                self.read_fast_mode();
+            }
             // A different session is a different pushed-default record.
             self.default_model_pushed = DefaultModelPushed::default();
+        }
+    }
+
+    /// pi named a session that had no id yet. A first read sent before that, as
+    /// after a rewind, is of this session, so the poll keeps what it gave.
+    pub(super) fn name_quota_entries(&mut self) {
+        let shared = self.quota_entries_log == Some(self.review_log.session());
+        if shared && (self.quota_entries_cursor.is_some() || self.first_read_is_shared()) {
+            self.enter_session_modes();
+        } else {
+            self.reset_quota_entries();
         }
     }
 
@@ -334,9 +361,32 @@ impl OrbitApp {
     }
 
     /// The resolved default as `(provider, id)`.
-    fn resolve_default_model(&self) -> Option<(String, String)> {
+    pub(super) fn resolve_default_model(&self) -> Option<(String, String)> {
         self.default_model_entry()
             .map(|model| (model.provider.clone(), model.id.clone()))
+    }
+
+    /// What decides the level each model starts at, for the thinking picker's
+    /// *Default* label. Reads pi's settings files, so call it when the picker
+    /// opens, never per frame.
+    pub(super) fn thinking_defaults(&self) -> crate::thinking_defaults::ThinkingDefaults {
+        use crate::thinking_defaults::ThinkingDefaults;
+        let orbit = self
+            .resolve_default_model()
+            .zip(self.session_default.thinking.clone())
+            .map(|((provider, id), level)| (provider, id, level));
+        if self.remote.is_some() {
+            return ThinkingDefaults::orbit_only(orbit);
+        }
+        let project = self
+            .current_workspace
+            .as_deref()
+            .filter(|project| self.project_trust_for(project).is_trusted());
+        ThinkingDefaults::read(
+            orbit,
+            &crate::pi_install::agent_dir(),
+            project,
+        )
     }
 
     /// Push the default model to the live session. One-shot: armed by a
@@ -450,20 +500,22 @@ impl OrbitApp {
         if self.extensions.quota().is_none() && self.extensions.workflow().is_none() {
             return;
         }
-        if self.quota_entries_inflight || self.quota_entries_next_poll > Instant::now() {
+        if self.quota_entries_inflight
+            || self.first_read_is_shared()
+            || self.quota_entries_next_poll > Instant::now()
+        {
             return;
         }
         if !self.client.as_mut().is_some_and(|client| client.is_alive()) {
             return;
         }
+        // A first read both still need, as after one that failed.
+        if self.quota_entries_cursor.is_none() && self.review_log_wants_first_read() {
+            self.sync_review_log();
+            return;
+        }
         self.quota_entries_inflight = true;
-        let interval = if self.quota_entries_bootstrap > 0 {
-            self.quota_entries_bootstrap -= 1;
-            QUOTA_ENTRY_BOOTSTRAP_INTERVAL
-        } else {
-            QUOTA_ENTRY_POLL_INTERVAL
-        };
-        self.quota_entries_next_poll = Instant::now() + interval;
+        self.schedule_quota_entries();
         let sent = self.send(
             CommandBody::GetEntries {
                 since: self.quota_entries_cursor.clone(),
@@ -474,6 +526,29 @@ impl OrbitApp {
             // No response is coming; unblock the next attempt.
             self.quota_entries_inflight = false;
         }
+    }
+
+    /// Whether a full read of the entries would serve the poll as well. It then
+    /// counts as this poll, whether or not one was due.
+    pub(super) fn join_first_read(&mut self) -> bool {
+        let wanted = self.extensions.quota().is_some() || self.extensions.workflow().is_some();
+        if !wanted || self.quota_entries_inflight || self.quota_entries_cursor.is_some() {
+            return false;
+        }
+        self.quota_entries_log = Some(self.review_log.session());
+        self.schedule_quota_entries();
+        true
+    }
+
+    /// Set when the poll after the one being sent is due.
+    fn schedule_quota_entries(&mut self) {
+        let interval = if self.quota_entries_bootstrap > 0 {
+            self.quota_entries_bootstrap -= 1;
+            QUOTA_ENTRY_BOOTSTRAP_INTERVAL
+        } else {
+            QUOTA_ENTRY_POLL_INTERVAL
+        };
+        self.quota_entries_next_poll = Instant::now() + interval;
     }
 
     /// Ask pi for provider auth capabilities. Harmless on a pi that doesn't
@@ -572,16 +647,8 @@ impl OrbitApp {
         method: String,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.account_auth_path(&provider) {
+        if let Err(error) = self.require_local_accounts() {
             self.set_error_from("account_profiles", error.to_string());
-            cx.notify();
-            return;
-        }
-        if self.selected_account_id(&provider).is_some()
-            && (self.auth.support() != AuthSupport::Supported || self.client.is_none())
-        {
-            // A Terminal login would silently modify Default, not this profile.
-            self.toast_warning(tr!("accounts.rpc_required"));
             cx.notify();
             return;
         }
@@ -907,13 +974,6 @@ impl OrbitApp {
     /// An explicit switch never re-keys — its path is already claimed.
     pub(super) fn adopt_session_file(&mut self, file: PathBuf) {
         if self.current_session_path.is_none() {
-            if self.remote.is_none() {
-                let selection = self.provider_accounts.selection();
-                if let Err(error) = self.provider_accounts.record_session(&file, &selection) {
-                    self.drop_client();
-                    self.set_error_from("account_profiles", error.to_string());
-                }
-            }
             self.current_session_path = Some(file);
         }
     }
@@ -921,19 +981,12 @@ impl OrbitApp {
     /// Park a background session, evicting the least-recently parked idle one
     /// if over the cap. Running sessions are never evicted.
     pub(super) fn park(&mut self, path: PathBuf, mut parked: ParkedSession) {
-        if let Err(error) = self
-            .provider_accounts
-            .record_session(&path, &parked.accounts)
-        {
-            self.set_error_from("account_profiles", error.to_string());
-            return;
-        }
         parked.parked_at = Instant::now();
         if self.lives.len() >= MAX_LIVE_SESSIONS {
             let victim = self
                 .lives
                 .iter()
-                .filter(|(_, p)| !p.busy)
+                .filter(|(_, p)| !p.has_live_work())
                 .min_by_key(|(_, p)| p.parked_at)
                 .map(|(k, _)| k.clone());
             if let Some(victim) = victim {
@@ -952,7 +1005,7 @@ impl OrbitApp {
         }
         let now = Instant::now();
         let alive = |parked: &ParkedSession| {
-            parked.busy || now.duration_since(parked.parked_at) < PARKED_IDLE_TTL
+            parked.has_live_work() || now.duration_since(parked.parked_at) < PARKED_IDLE_TTL
         };
         self.lives.retain(|_, parked| alive(parked));
         self.pending_parks.retain(alive);

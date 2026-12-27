@@ -159,7 +159,7 @@ fn unclaimed_running_session_parks_pending_and_rekeys(cx: &mut gpui::TestAppCont
             app.adopt_client(client);
             app.current_session_path = None;
             app.busy = true;
-            app.send(CommandBody::NewSession, "new_session");
+            app.send(CommandBody::NewSession { parent_session: None }, "new_session");
 
             app.park_active_session();
 
@@ -240,6 +240,33 @@ fn runtime_continue_restores_an_unlisted_parked_run(cx: &mut gpui::TestAppContex
     });
 }
 
+/// A choice made on the New Task page waits for that task's id. Opening another
+/// session first must not hand it over: that one would be billed at the fast
+/// rate, or start in Plan, without anyone asking.
+#[gpui::test]
+fn a_waiting_choice_does_not_go_to_the_session_opened_next(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    let session = SessionInfo {
+        path: "/nowhere/session.jsonl".into(),
+        id: "opened-next".into(),
+        cwd: "/nowhere".into(),
+        title: "Opened next".into(),
+        first_message: String::new(),
+        modified: SystemTime::UNIX_EPOCH,
+    };
+    cx.update(|cx| app.update(cx, |app, cx| {
+        app.session_id = None;
+        app.current_session_path = None;
+        app.fast_pending = true;
+        app.fast_mode = true;
+        app.set_workflow_mode(WorkflowMode::Plan, cx);
+        assert_eq!(app.workflow_pending, Some(WorkflowMode::Plan));
+        app.switch_to_session(session, true, cx);
+        assert!(!app.fast_pending && !app.fast_mode);
+        assert_eq!((app.workflow_pending, app.workflow_mode), (None, WorkflowMode::default()));
+    }));
+}
+
 #[gpui::test]
 fn missing_parked_session_stays_parked_and_shows_unavailable(cx: &mut gpui::TestAppContext) {
     let app = test_app(cx);
@@ -259,6 +286,9 @@ fn missing_parked_session_stays_parked_and_shows_unavailable(cx: &mut gpui::Test
         app.park(session.path.clone(), ParkedSession {
             workspace: None,
             queue_images: Default::default(),
+            shell: Default::default(),
+            tree_moves: false,
+            review_sync: Default::default(),
             client,
             #[cfg(target_os = "macos")]
             computer: None,
@@ -266,11 +296,8 @@ fn missing_parked_session_stays_parked_and_shows_unavailable(cx: &mut gpui::Test
             computer_access: None,
             #[cfg(target_os = "macos")]
             computer_dock: Default::default(),
-            accounts: app.provider_accounts.selection(),
             transcript: Transcript::new(),
             busy: true,
-            added: 0,
-            removed: 0,
             mcp_stamp: stamp,
             turns: crate::turn_review::TurnClock::default(),
             widgets: Vec::new(),
@@ -329,7 +356,9 @@ fn shortcut_switch_to_a_warm_session_keeps_the_running_process(cx: &mut gpui::Te
                 ParkedSession {
                     workspace: None,
                     queue_images: Default::default(),
-                    accounts: app.provider_accounts.selection(),
+                    shell: Default::default(),
+                    tree_moves: false,
+                    review_sync: Default::default(),
                     client: parked_target,
                     #[cfg(target_os = "macos")]
                     computer: None,
@@ -339,8 +368,6 @@ fn shortcut_switch_to_a_warm_session_keeps_the_running_process(cx: &mut gpui::Te
                     computer_dock: Default::default(),
                     transcript: Transcript::new(),
                     busy: false,
-                    added: 0,
-                    removed: 0,
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
@@ -424,7 +451,9 @@ exec cat >/dev/null
                 ParkedSession {
                     workspace: None,
                     queue_images: Default::default(),
-                    accounts: app.provider_accounts.selection(),
+                    shell: Default::default(),
+                    tree_moves: false,
+                    review_sync: Default::default(),
                     client: parked_target,
                     #[cfg(target_os = "macos")]
                     computer: None,
@@ -434,8 +463,6 @@ exec cat >/dev/null
                     computer_dock: Default::default(),
                     transcript: Transcript::new(),
                     busy: false,
-                    added: 0,
-                    removed: 0,
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
@@ -588,7 +615,9 @@ fn cross_workspace_switch_back_resumes_the_running_session(cx: &mut gpui::TestAp
                 ParkedSession {
                     workspace: None,
                     queue_images: Default::default(),
-                    accounts: app.provider_accounts.selection(),
+                    shell: Default::default(),
+                    tree_moves: false,
+                    review_sync: Default::default(),
                     client: parked_target,
                     #[cfg(target_os = "macos")]
                     computer: None,
@@ -598,8 +627,6 @@ fn cross_workspace_switch_back_resumes_the_running_session(cx: &mut gpui::TestAp
                     computer_dock: Default::default(),
                     transcript: Transcript::new(),
                     busy: false,
-                    added: 0,
-                    removed: 0,
                     mcp_stamp: stamp_b,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
@@ -678,7 +705,9 @@ fn queued_messages_survive_a_switch_away_and_back(cx: &mut gpui::TestAppContext)
                 ParkedSession {
                     workspace: None,
                     queue_images: Default::default(),
-                    accounts: app.provider_accounts.selection(),
+                    shell: Default::default(),
+                    tree_moves: false,
+                    review_sync: Default::default(),
                     client: parked_target,
                     #[cfg(target_os = "macos")]
                     computer: None,
@@ -688,8 +717,6 @@ fn queued_messages_survive_a_switch_away_and_back(cx: &mut gpui::TestAppContext)
                     computer_dock: Default::default(),
                     transcript: Transcript::new(),
                     busy: false,
-                    added: 0,
-                    removed: 0,
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
@@ -774,7 +801,9 @@ exec cat >/dev/null
                 ParkedSession {
                     workspace: None,
                     queue_images: Default::default(),
-                    accounts: app.provider_accounts.selection(),
+                    shell: Default::default(),
+                    tree_moves: false,
+                    review_sync: Default::default(),
                     client: parked_target,
                     #[cfg(target_os = "macos")]
                     computer: None,
@@ -784,8 +813,6 @@ exec cat >/dev/null
                     computer_dock: Default::default(),
                     transcript: Transcript::new(),
                     busy: false,
-                    added: 0,
-                    removed: 0,
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
@@ -948,6 +975,62 @@ while IFS= read -r line; do :; done
     });
 }
 
+/// A command that ends in the background takes its open question with it.
+#[gpui::test]
+fn a_background_question_can_be_taken_back(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    let fake = FakePi::install("withdrawn-question", r#"#!/bin/sh
+printf '%s\n' '{"type":"agent_start"}' '{"type":"extension_ui_request","id":"q","method":"select","title":"[orbit-guard] sandbox-site\ta.com — curl a.com","options":["Allow once","Deny"]}'
+while IFS= read -r line; do
+  case "$line" in *take-back*) printf '%s\n' '{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"orbit-guard-withdrawn","statusText":"[orbit-guard] sandbox-site\ta.com — curl a.com"}';; esac
+done
+"#.to_string());
+    let path = fake.dir.join("session.jsonl");
+    let session = SessionInfo {
+        path: path.clone(),
+        id: "withdrawn-question".into(),
+        cwd: fake.dir.clone(),
+        title: "Withdrawn question".into(),
+        first_message: "curl".into(),
+        modified: SystemTime::now(),
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let client = spawn_fake(app, &fake);
+            app.adopt_client(client);
+            app.current_session_path = Some(path.clone());
+            app.busy = true;
+            app.execution.start();
+            app.park_active_session();
+        });
+    });
+    let waiting = |app: &OrbitApp| {
+        app.lives
+            .get(&path)
+            .is_some_and(|parked| parked.execution.status() == SessionStatus::WaitingApproval)
+    };
+    pump_until(cx, &app, Duration::from_secs(5), waiting);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // Opened once, so the parked session holds the bar itself.
+            app.switch_to_session(session.clone(), true, cx);
+            assert!(app.approval.is_some());
+            app.park_active_session();
+            let parked = app.lives.get_mut(&path).unwrap();
+            assert!(parked.interaction.approval.is_some());
+            parked.client.send(CommandBody::Raw(serde_json::json!({"type": "take-back"}))).unwrap();
+        });
+    });
+    pump_until(cx, &app, Duration::from_secs(5), |app| !waiting(app));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.switch_to_session(session.clone(), true, cx);
+            assert!(app.approval.is_none());
+            assert_eq!(app.execution.status(), SessionStatus::Running);
+        });
+    });
+}
+
 #[gpui::test]
 fn background_completion_survives_process_reaping_and_reading(cx: &mut gpui::TestAppContext) {
     let app = test_app(cx);
@@ -982,4 +1065,52 @@ exec cat >/dev/null
             );
         });
     });
+}
+
+/// Images past the provider's cap are called out before the prompt leaves, once
+/// per session; a model with no known cap is never warned about.
+#[gpui::test]
+fn an_oversized_request_is_called_out_before_it_is_sent(cx: &mut gpui::TestAppContext) {
+    let app = cx.update(|cx| {
+        cx.set_global(Theme::for_id(ThemeId::Orbit));
+        cx.new(OrbitApp::new)
+    });
+    let fake = FakePi::start("oversize");
+    cx.update(|cx| app.update(cx, |app, cx| {
+        app.client = Some(spawn_fake(app, &fake));
+        app.runtime.alive = true;
+        app.model_provider = "p".into();
+        app.model_id = "m".into();
+        let attach = |app: &mut OrbitApp| {
+            let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![0; 30]);
+            app.attachments = vec![Attachment::from_image(&image, 1)];
+        };
+        attach(app);
+        app.submit("no known cap".into(), cx);
+        assert_eq!(app.toasts.items().len(), 0);
+
+        app.request_caps.insert(("p".into(), "m".into()), 10);
+        attach(app);
+        app.submit("over".into(), cx);
+        assert_eq!(app.toasts.items().len(), 1);
+        assert!(app.attachments.is_empty(), "the prompt still went out");
+        let revision = app.toasts.items()[0].revision;
+        attach(app);
+        app.submit("over again".into(), cx);
+        assert_eq!(app.toasts.items()[0].revision, revision, "said once");
+
+        // Each queued message fits by itself; the second does not fit with the
+        // first, which is not in the transcript yet.
+        let size =
+            app.transcript.history_image_bytes() + app.queue_images.queued_bytes();
+        app.request_caps.insert(("p".into(), "m".into()), size + 60);
+        app.busy = true;
+        attach(app);
+        app.submit("queued".into(), cx);
+        assert_eq!(app.toasts.items()[0].revision, revision, "it fits");
+        attach(app);
+        app.submit("queued too".into(), cx);
+        let warned = app.toasts.items().len() > 1 || app.toasts.items()[0].revision > revision;
+        assert!(warned, "together they do not");
+    }));
 }
