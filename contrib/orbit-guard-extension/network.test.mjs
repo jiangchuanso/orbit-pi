@@ -63,8 +63,12 @@ afterEach(() => {
   site.close();
 });
 
-/** Send raw text and read until the other side closes or goes quiet. */
-function raw(text, { quiet = 150 } = {}) {
+/**
+ * Send raw text and read until the other side closes or goes quiet. A reply
+ * that comes in parts can pause for longer than that on a busy machine: name
+ * its last part in `until`, and the pause may be long.
+ */
+function raw(text, { until, quiet = until ? 5000 : 150 } = {}) {
   return new Promise((resolve) => {
     const socket = net.connect(proxy.port, "127.0.0.1", () => socket.write(text));
     let reply = "";
@@ -76,6 +80,7 @@ function raw(text, { quiet = 150 } = {}) {
     };
     socket.on("data", (data) => {
       reply += data;
+      if (until?.test(reply)) return done();
       clearTimeout(timer);
       timer = setTimeout(done, quiet);
     });
@@ -84,7 +89,8 @@ function raw(text, { quiet = 150 } = {}) {
   });
 }
 
-const connectTo = (target, rest = "") => raw(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n${rest}`);
+const connectTo = (target, rest = "", options) =>
+  raw(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n${rest}`, options);
 
 test("a site is its exact name, and a port when it is not the web's", () => {
   assert.equal(siteOf("Example.COM", 443), "example.com");
@@ -109,10 +115,10 @@ test("only public addresses count as the internet", () => {
 
 test("an allowed site is reached, both ways a program asks", async () => {
   // The request follows CONNECT in the same bytes, as some programs send it.
-  const tunnel = await connectTo("example.com:443", "GET /in HTTP/1.1\r\nHost: x\r\n\r\n");
+  const tunnel = await connectTo("example.com:443", "GET /in HTTP/1.1\r\nHost: x\r\n\r\n", { until: /hello/ });
   assert.match(tunnel, /^HTTP\/1\.1 200 /);
   assert.match(tunnel, /hello/);
-  const plain = await raw("GET http://example.com/a?b=1 HTTP/1.1\r\nHost: evil.com\r\nProxy-Authorization: x\r\nConnection: close, X-Drop\r\nX-Drop: 1\r\n\r\n");
+  const plain = await raw("GET http://example.com/a?b=1 HTTP/1.1\r\nHost: evil.com\r\nProxy-Authorization: x\r\nConnection: close, X-Drop\r\nX-Drop: 1\r\n\r\n", { until: /hello/ });
   assert.match(plain, /hello/);
   assert.equal(seen[1].url, "/a?b=1");
   assert.equal(seen[1].headers.host, "example.com", "the site that was asked about");
@@ -137,7 +143,7 @@ test("a refused site is not even looked up", async () => {
 
 test("each request on one connection is asked about", async () => {
   answer = async (name) => name === "a.com";
-  const reply = await raw("GET http://a.com/1 HTTP/1.1\r\nHost: a.com\r\n\r\nGET http://b.com/2 HTTP/1.1\r\nHost: b.com\r\n\r\n");
+  const reply = await raw("GET http://a.com/1 HTTP/1.1\r\nHost: a.com\r\n\r\nGET http://b.com/2 HTTP/1.1\r\nHost: b.com\r\n\r\n", { until: / 403 / });
   assert.match(reply, / 200 [^]* 403 /);
   assert.deepEqual(asked, ["a.com", "b.com"]);
   assert.equal(seen.length, 1);

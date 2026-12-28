@@ -1820,9 +1820,10 @@ The composer is a primary work surface.
   `composer_fill` with a `border_strong` edge and the card shadow, and covers the frame's outline so the
   two draw one silhouette. The context row is the frame's foot. The cards stacked above the
   composer take the frame's fill, so together they read as one panel.
-- **A conversation fills its panel.** Messages, cards and the composer share one width,
+- **A conversation fills its panel by default.** Messages, cards and the composer share one width,
   `transcript_view::conversation_width`: the panel less 20px a side, or less the navigation rail's gutter
-  on both sides once there is room for it. Never give the composer a width of its own.
+  on both sides once there is room for it. With Conversation width set to Centered it also stops at
+  960px, and a wide table may still use the room beside it. Never give the composer a width of its own.
 - **One toolbar line.** Add, access, workflow, then model, thinking and a 32px round Send. On a narrow
   column access and workflow show their icons alone; only when that still cannot fit does the
   send half wrap.

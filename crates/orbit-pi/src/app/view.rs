@@ -694,7 +694,10 @@ impl Render for OrbitApp {
         let composer_panel = panel_width - composer_clear;
         let page_column = f32::from(new_task::column_width(composer_panel));
         let session_column =
-            f32::from(crate::transcript_view::conversation_width(composer_panel));
+            f32::from(crate::transcript_view::conversation_width(
+                composer_panel,
+                theme.ui.conversation_width,
+            ));
         let composer_compact = (if empty
             || self.new_task_settle_pending
             || new_task::settling(self.new_task_settle_at, &theme)

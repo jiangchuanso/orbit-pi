@@ -1,0 +1,9 @@
+# Read by `cargo audit` (the `audit` job in .github/workflows/ci.yml).
+[advisories]
+ignore = [
+    # zbus: an unknown header field closes the D-Bus connection. Cargo.lock has
+    # 6.9.0 and 5.19.1, and both contain the fix, but the advisory lists only
+    # >= 6.9.0 as patched. Remove this once it lists 5.19.1 too; until then
+    # keep the 5.x copy at 5.19.1 or later, because the audit no longer checks.
+    "RUSTSEC-2026-0724",
+]

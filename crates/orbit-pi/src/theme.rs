@@ -521,6 +521,32 @@ impl MotionPreference {
     }
 }
 
+/// How wide a conversation and its message box get
+/// ([`crate::transcript_view::conversation_width`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ConversationWidth {
+    /// Use the whole panel.
+    #[default]
+    Fill,
+    /// A centered column that stops at a comfortable line length.
+    Centered,
+}
+
+impl ConversationWidth {
+    pub const ALL: [Self; 2] = [Self::Centered, Self::Fill];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fill => "fill",
+            Self::Centered => "centered",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|width| width.as_str() == value)
+    }
+}
+
 /// Orbit UI preferences: language, type sizes, density, and composer behavior.
 /// Every size is px with the built-in defaults (UI 14, terminal / editor 13);
 /// only spacing density remains a percentage.
@@ -535,6 +561,8 @@ pub struct UiPrefs {
     pub editor_font_size: f32,
     /// Global spacing multiplier, percent ("Spacing Density").
     pub spacing_density: u32,
+    /// Whether conversations fill the panel or keep a centered column.
+    pub conversation_width: ConversationWidth,
     /// How motion is decided. `Reduced` and `Full` are the user's own answer;
     /// `System` follows the OS. Every surface reads the resolved value through
     /// [`Theme::reduce_motion`], never this field.
@@ -568,6 +596,7 @@ impl Default for UiPrefs {
             terminal_font_size: 13.,
             editor_font_size: 13.,
             spacing_density: 100,
+            conversation_width: ConversationWidth::default(),
             motion: MotionPreference::System,
             composer_send_mode: crate::composer_send::SendMode::default(),
             // On by default, like a native text view: the exclusion rules keep
@@ -651,6 +680,13 @@ impl UiPrefs {
                 prefs.spacing_density = density;
             }
         }
+        if let Some(width) = value
+            .get("conversation_width")
+            .and_then(Value::as_str)
+            .and_then(ConversationWidth::parse)
+        {
+            prefs.conversation_width = width;
+        }
         if let Some(motion) = value
             .get("motion")
             .and_then(Value::as_str)
@@ -708,6 +744,7 @@ impl UiPrefs {
             "terminal_font_size": self.terminal_font_size,
             "editor_font_size": self.editor_font_size,
             "spacing_density": self.spacing_density,
+            "conversation_width": self.conversation_width.as_str(),
             "motion": self.motion.as_str(),
             // Kept for one release so a downgrade keeps the choice: the older
             // build reads this bool and ORs the OS read exactly as it used to.
@@ -2779,6 +2816,30 @@ mod tests {
             serde_json::json!({ "time_format": "swatch beats" }),
         ] {
             assert_eq!(UiPrefs::from_value(&value).time_format, TimeFormat::System);
+        }
+    }
+
+    #[test]
+    fn the_conversation_width_survives_a_restart() {
+        for conversation_width in ConversationWidth::ALL {
+            let ui = UiPrefs {
+                conversation_width,
+                ..UiPrefs::default()
+            };
+            assert_eq!(
+                UiPrefs::from_value(&ui.to_value()).conversation_width,
+                conversation_width
+            );
+        }
+        // A file from before the setting, or from a newer Orbit, fills.
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({ "conversation_width": "golden ratio" }),
+        ] {
+            assert_eq!(
+                UiPrefs::from_value(&value).conversation_width,
+                ConversationWidth::Fill
+            );
         }
     }
 

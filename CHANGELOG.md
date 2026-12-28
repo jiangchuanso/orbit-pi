@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Conversation width** in Settings → Appearance: **Centered** keeps messages and the message box in a 960px column in the middle of the window, so lines stay short on a wide monitor. **Fill the panel** is the default and works as before (#273).
+
+### Fixed
+
+- The Linux bundle's desktop entry now sets `StartupWMClass=dev.orbit.pi`, so GNOME and KDE can match the running window to the launcher icon instead of showing a separate generic icon.
+- On Linux, a malformed D-Bus message from another program can no longer cut Orbit off from desktop services such as notifications and the tray (`zbus` updated for RUSTSEC-2026-0724).
+
 ## [0.2.34] - 2026-12-26
 
 ### Added

@@ -11,7 +11,7 @@ use crate::theme::tokens::{
 };
 use crate::theme::Tone;
 use crate::clock::TimeFormat;
-use crate::theme::MotionPreference;
+use crate::theme::{ConversationWidth, MotionPreference};
 use crate::ui::banner::{Banner, BannerTone};
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::button::{ButtonGroup};
@@ -569,6 +569,11 @@ const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
         SettingsSection::Appearance,
         "settings.spacing_density",
         "spacing density compact comfortable",
+    ),
+    (
+        SettingsSection::Appearance,
+        "settings.conversation_width",
+        "conversation chat message width column centered fill layout",
     ),
     (
         SettingsSection::Appearance,
@@ -5981,6 +5986,36 @@ impl OrbitApp {
         cx.notify();
     }
 
+    /// Appearance → Conversation width. The transcript and the composer read
+    /// the preference on every render.
+    fn conversation_width_control(&self, theme: Theme, this: Entity<OrbitApp>) -> AnyElement {
+        let mut group = ButtonGroup::new().size(ButtonSize::Large);
+        for (index, width) in ConversationWidth::ALL.into_iter().enumerate() {
+            let this = this.clone();
+            group = group.segment(
+                ("conversation-width", index),
+                match width {
+                    ConversationWidth::Centered => tr!("settings.conversation_width_centered"),
+                    ConversationWidth::Fill => tr!("settings.conversation_width_fill"),
+                },
+                width == theme.ui.conversation_width,
+                move |_, _, cx| this.update(cx, |app, cx| app.set_conversation_width(width, cx)),
+            );
+        }
+        group.render(&theme).into_any_element()
+    }
+
+    pub(super) fn set_conversation_width(
+        &mut self,
+        width: ConversationWidth,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ui = theme::get(cx).ui;
+        ui.conversation_width = width;
+        theme::set_ui_prefs(cx, ui);
+        cx.notify();
+    }
+
     /// Two-button segmented control for the follow-up delivery mode.
     pub(super) fn follow_up_mode_toggle(&self, theme: Theme, this: Entity<OrbitApp>) -> AnyElement {
         Self::delivery_mode_toggle(
@@ -6628,6 +6663,13 @@ impl OrbitApp {
                             this.clone(),
                             cx,
                         )),
+                    ),
+                    self.setting_row(
+                        theme,
+                        &tr!("settings.conversation_width"),
+                        Some(&tr!("settings.conversation_width_description")),
+                        None,
+                        Some(self.conversation_width_control(theme, this.clone())),
                     ),
                 ],
             ),

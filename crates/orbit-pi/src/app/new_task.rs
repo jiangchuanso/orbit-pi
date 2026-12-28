@@ -23,7 +23,8 @@ use crate::theme::tokens::Motion;
 use crate::theme::Theme;
 
 /// Widest the centered new-task composer gets: narrower than a session's column,
-/// which fills the panel (`transcript_view::conversation_width`). It shrinks with the window.
+/// which follows the Conversation width setting (`transcript_view::conversation_width`).
+/// It shrinks with the window.
 pub(super) const COMPOSER_MAX_W: f32 = 800.;
 
 /// Side padding the page keeps around the column, matching the composer

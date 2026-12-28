@@ -62,7 +62,7 @@ use crate::theme::tokens::{
     IconSize, Motion, Radius, StyledExt, TextSize, BORDER_WIDTH,
 };
 use crate::theme::Tone;
-use crate::theme::{self, Theme, ThemeMode};
+use crate::theme::{self, ConversationWidth, Theme, ThemeMode};
 use crate::transcript::{ChatMessage, HistoryCard, ShellRow, Step, SummaryRow, ToolCall, ToolFacts};
 use crate::turn_review::{ChangedFile, TurnFiles};
 use crate::ui::button::{IconButton};
@@ -189,14 +189,22 @@ const RAIL_MIN_COLUMN_WIDTH: f32 = 960.0;
 /// The width of the conversation: messages, cards and the composer under them.
 /// It fills the panel. In a wide one it also keeps clear of the navigation rail
 /// on the left, by the same amount on the right, whether or not the rail is
-/// showing, so the column never moves when it appears.
-pub(crate) fn conversation_width(main_width: Pixels) -> Pixels {
+/// showing, so the column never moves when it appears. `Centered` (Settings →
+/// Appearance) also stops it at [`CENTERED_COLUMN_WIDTH`].
+pub(crate) fn conversation_width(main_width: Pixels, mode: ConversationWidth) -> Pixels {
     let main = f32::from(main_width);
     let rail =
         NAVIGATION_RAIL_LEFT + NAVIGATION_RAIL_WIDTH + NAVIGATION_RAIL_CONTENT_GAP;
     let beside_rail = (main - 2. * rail).max(RAIL_MIN_COLUMN_WIDTH);
-    px(beside_rail.min(main - 2. * CONVERSATION_PAD_X).max(0.))
+    let fill = beside_rail.min(main - 2. * CONVERSATION_PAD_X).max(0.);
+    px(match mode {
+        ConversationWidth::Fill => fill,
+        ConversationWidth::Centered => fill.min(CENTERED_COLUMN_WIDTH),
+    })
 }
+
+/// The widest a `Centered` conversation gets.
+const CENTERED_COLUMN_WIDTH: f32 = 960.0;
 
 /// The conversation's side padding in a panel too narrow for the rail.
 const CONVERSATION_PAD_X: f32 = 20.0;
@@ -2267,6 +2275,8 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
     let rail_scroll = view.rail_scroll.clone();
     let rail_autoscroll = view.rail_autoscroll.clone();
     let scroller = view.scroller.clone();
+    let width_mode = theme::get(cx).ui.conversation_width;
+    scroller.sync_conversation_width(width_mode);
     let summary_files = view.summary_files.clone();
     let summary_turn = view.summary_turn;
     let history_cards = view.history_cards.clone();
@@ -2311,7 +2321,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
         px(0.)
     };
     let available_width = (view.main_width - px(2. * CONVERSATION_PAD_X)).max(px(0.));
-    let column_width = conversation_width(view.main_width);
+    let column_width = conversation_width(view.main_width, width_mode);
     let table_breakout = TableBreakout {
         max_width: (available_width - table_inset * 2.).max(column_width),
         column_width,
@@ -19726,7 +19736,7 @@ mod tests {
                     .bounds
             };
             let paragraph = bounds(&prose);
-            assert_eq!(paragraph.size.width, conversation_width(px(width)));
+            assert_eq!(paragraph.size.width, conversation_width(px(width), ConversationWidth::Fill));
             // Both two-column prose tables and four-column short tables fit.
             // Width depends on content, not merely the number of columns.
             for (first, last) in [("Repeated group", "New component"), ("One", "Four")] {
@@ -19827,7 +19837,7 @@ mod tests {
                 .find(|block| block.text.as_ref() == "Reservations")
                 .unwrap()
                 .bounds;
-            assert_eq!(before.size.width, conversation_width(px(width)));
+            assert_eq!(before.size.width, conversation_width(px(width), ConversationWidth::Fill));
             assert_eq!(before.left(), after.left());
             assert_eq!(before.size.width, after.size.width);
             assert!(after.top() > last.bottom());
@@ -19909,7 +19919,7 @@ mod tests {
                 gpui::size(px(width), px(1600.)),
                 |_, _| view.clone().into_element(),
             );
-            let column_width = conversation_width(px(width));
+            let column_width = conversation_width(px(width), ConversationWidth::Fill);
             let column_left = (px(width) - column_width) / 2.;
             for selector in ["activity-group-0-0", "activity-group-0-1"] {
                 let bounds = cx
@@ -20056,7 +20066,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(
                         paragraph.bounds.size.width,
-                        conversation_width(px(width))
+                        conversation_width(px(width), ConversationWidth::Fill)
                     );
                 }
                 assert_eq!(scroller.item_count(), 1);

@@ -52,6 +52,7 @@ Name=Orbit Pi
 Comment=Native workbench for the pi coding agent
 Exec=orbit-pi
 Icon=dev.orbit.pi
+StartupWMClass=dev.orbit.pi
 Categories=Development;
 Terminal=false
 EOF

@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::app::new_task;
-use crate::theme::{Theme, ThemeId};
+use crate::theme::{ConversationWidth, Theme, ThemeId};
 use std::time::{Duration, Instant};
 
 /// An app on the new-task page with every dependency satisfied (otherwise the
@@ -410,7 +410,8 @@ fn reduce_motion_docks_the_composer_on_the_frame_it_sends(cx: &mut gpui::TestApp
     assert_eq!(
         box_.size.width,
         crate::transcript_view::conversation_width(
-            px(1200.) - view::card_inset(&Theme::for_id(ThemeId::Orbit)) * 2.
+            px(1200.) - view::card_inset(&Theme::for_id(ThemeId::Orbit)) * 2.,
+            ConversationWidth::Fill,
         ),
         "the session's column width, painted at once"
     );
@@ -429,14 +430,65 @@ fn reduce_motion_docks_the_composer_on_the_frame_it_sends(cx: &mut gpui::TestApp
 #[test]
 fn the_conversation_fills_the_panel() {
     use crate::transcript_view::conversation_width;
-    assert_eq!(conversation_width(px(600.)), px(560.));
-    assert_eq!(conversation_width(px(1900.)), px(1756.));
-    assert_eq!(conversation_width(px(10.)), px(0.));
+    let fill = |main: f32| conversation_width(px(main), ConversationWidth::Fill);
+    assert_eq!(fill(600.), px(560.));
+    assert_eq!(fill(1900.), px(1756.));
+    assert_eq!(fill(10.), px(0.));
     let mut last = px(0.);
     for main in 0..3000 {
-        let width = conversation_width(px(main as f32));
+        let width = fill(main as f32);
         assert!(width >= last && width - last <= px(1.), "jumps at {main}px");
         last = width;
+    }
+}
+
+/// Centered stops at 960px in a wide panel and matches Fill in a narrow one.
+#[test]
+fn a_centered_conversation_stops_at_its_column() {
+    use crate::transcript_view::conversation_width;
+    for main in 0..3000 {
+        let main = px(main as f32);
+        assert_eq!(
+            conversation_width(main, ConversationWidth::Centered),
+            conversation_width(main, ConversationWidth::Fill).min(px(960.)),
+        );
+    }
+}
+
+/// The setting reaches the docked composer at once, and keeps it centered.
+#[gpui::test]
+fn the_conversation_width_setting_moves_the_composer(cx: &mut gpui::TestAppContext) {
+    let app = new_task_app(cx);
+    let cx = cx.add_empty_window();
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.transcript.append_user_message("hello", Vec::new());
+            cx.notify();
+        });
+    });
+    for (mode, centered) in [
+        (ConversationWidth::Fill, false),
+        (ConversationWidth::Centered, true),
+        (ConversationWidth::Fill, false),
+    ] {
+        cx.update(|_, cx| {
+            let mut theme = Theme::for_id(ThemeId::Orbit);
+            theme.ui.conversation_width = mode;
+            cx.set_global(theme);
+            app.update(cx, |_, cx| cx.notify());
+        });
+        draw(cx, &app, 1800., 900.);
+        let slot = cx.debug_bounds("transcript-slot").expect("the transcript");
+        let box_ = cx.debug_bounds("composer-box").expect("the composer");
+        if centered {
+            assert_eq!(box_.size.width, px(960.));
+        } else {
+            assert!(box_.size.width > px(960.), "{box_:?}");
+        }
+        assert!(
+            (box_.center().x - slot.center().x).abs() <= px(1.),
+            "composer {box_:?} is off the transcript's center {slot:?}"
+        );
     }
 }
 
