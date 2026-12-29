@@ -23,7 +23,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-22.04, windows-latest]
+        # Fork-only: the macOS arm64 hosted pool repeatedly abandoned this job
+        # before acquiring a runner ("The job was not acquired by Runner of type
+        # hosted"). The Intel pool is separate and still builds/clippy/tests the
+        # macOS code (release.yml covers both Apple targets).
+        os: [macos-15-intel, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
