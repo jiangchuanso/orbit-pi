@@ -1,7 +1,7 @@
 import AppKit
 @preconcurrency import ApplicationServices
 import Carbon.HIToolbox
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 // `orbit-computer-use serve`: a long-lived worker Orbit drives over stdin/stdout JSONL,
 // one object per line. Orbit owns the grants and the approval card, so this mode never

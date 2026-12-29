@@ -1,5 +1,5 @@
 import AppKit
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 @available(macOS 15, *) @MainActor private final class RecordingControls: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {

@@ -1,7 +1,7 @@
 import AppKit
 // The SDK declares kAXTrustedCheckOptionPrompt as a mutable C global. Only read it on the main actor.
 @preconcurrency import ApplicationServices
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 // ScreenCaptureKit window discovery needs Screen Recording even for AX operations.
 // Normal operations only preflight; only the Settings command below may request access.
