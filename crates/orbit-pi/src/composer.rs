@@ -1410,6 +1410,12 @@ impl ComposerInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing() {
+            // A composition that never ends blocks paste for good (#280).
+            log::warn!(
+                target: "orbit_input",
+                "paste ignored: IME composition open (preedit empty: {})",
+                self.marked_range.is_none()
+            );
             return;
         }
         // Only the chat composer's attachment queues are ever drained. Any

@@ -88,6 +88,7 @@ mod hidden_models;
 mod highlight;
 mod http;
 mod i18n;
+mod input_log;
 mod issue_message;
 mod layout;
 mod keybindings;
@@ -1007,6 +1008,9 @@ fn main() {
     // A driver reset of the GPU context panics inside the pinned renderer;
     // exit with one clear line instead of a double panic (#213).
     gpu_crash::install_hook();
+    // Keep IME and clipboard failures, which otherwise vanish (#280).
+    #[cfg(windows)]
+    input_log::install();
 
     let mut application = gpui_platform::application().with_assets(assets::Assets);
     // Remote author avatars need an HTTP client; without one GPUI renders

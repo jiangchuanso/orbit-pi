@@ -1,6 +1,6 @@
 [package]
 name = "orbit-pi"
-version = "0.2.34"
+version = "0.2.35"
 description = "Native GPUI workbench for the pi coding agent"
 edition.workspace = true
 license.workspace = true
@@ -53,6 +53,9 @@ ignore = "0.4"
 # notify backend elsewhere). Scans run off-thread; the UI only drains a list.
 notify-debouncer-mini = { version = "0.8", features = ["macos_fsevent"] }
 anyhow = { workspace = true }
+# The facade gpui reports through; `input_log.rs` keeps its Windows input
+# errors. Already in the graph, so this adds no new package.
+log = "0.4"
 # Signed in-app updates: verify the EdDSA signature every release feed and
 # artifact carries, against the key embedded by `build.rs`. The same key
 # verifies the appcast signature on every platform, so the three update

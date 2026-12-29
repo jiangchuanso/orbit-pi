@@ -93,7 +93,10 @@ provider calls above:
 * session-retention policy;
 * the live event log of each delegated subagent (`subagent-logs/`, readable
   only by you), so its tab can show what it did; logs older than a week are
-  removed when the next delegation starts.
+  removed when the next delegation starts;
+* on Windows, a small log of input-method and clipboard problems
+  (`input.log`, with one older copy). It never holds what you type or paste,
+  and Orbit does not send it anywhere.
 
 There is no `analytics.json`, no pseudonymous identifier, and no queue of
 events.

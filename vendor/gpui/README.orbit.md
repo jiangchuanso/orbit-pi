@@ -133,6 +133,11 @@ the tree complete without a role or label at every call site.
   `WM_INPUTLANGCHANGE`. Return `None` for the former so `DefWindowProc` still
   runs. An empty preedit need not end a composition (#100), but switching
   languages must release Backspace and shortcuts from the old IME (#206).
+- `src/events.rs`, `src/window.rs`: `update_ime_enabled` records the new state
+  only after `ImmAssociateContextEx` succeeds, so a failure is retried on the
+  next frame (`ime_update_failed` keeps the log to one line per failure). IME
+  attach, detach and lost composition ends go to the `orbit_input` log target,
+  which `crates/orbit-pi/src/input_log.rs` writes to disk (#280).
 
 ## Checking a refresh
 

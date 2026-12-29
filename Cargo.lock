@@ -4601,7 +4601,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-pi"
-version = "0.2.34"
+version = "0.2.35"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4622,6 +4622,7 @@ dependencies = [
  "include_dir",
  "ksni",
  "libc",
+ "log",
  "lopdf",
  "markdown2pdf",
  "ml-dsa",
@@ -4649,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-rpc"
-version = "0.2.34"
+version = "0.2.35"
 dependencies = [
  "anyhow",
  "libc",

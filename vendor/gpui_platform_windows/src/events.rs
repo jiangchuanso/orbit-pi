@@ -156,7 +156,12 @@ impl WindowsWindowInner {
             WM_IME_ENDCOMPOSITION => {
                 // An empty preedit need not end a session. Close it explicitly
                 // after commit or cancel, then let DefWindowProc run as usual.
-                self.with_input_handler(|input_handler| input_handler.unmark_text());
+                if self
+                    .with_input_handler(|input_handler| input_handler.unmark_text())
+                    .is_none()
+                {
+                    log::warn!(target: "orbit_input", "IME composition ended with no text field to tell");
+                }
                 None
             }
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -706,27 +711,42 @@ impl WindowsWindowInner {
             .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
             .unwrap_or(false);
         if ime_enabled == self.state.ime_enabled.get() {
+            self.state.ime_update_failed.set(false);
             return;
         }
-        self.state.ime_enabled.set(ime_enabled);
-        unsafe {
+        // Orbit (#280): record the new state only once Windows accepts it, so a
+        // failed call is tried again on the next frame. Upstream records it
+        // first, which leaves a field without its IME until focus moves.
+        let retrying = self.state.ime_update_failed.get();
+        let result = unsafe {
             if ime_enabled {
-                ImmAssociateContextEx(handle, HIMC::default(), IACE_DEFAULT)
-                    .ok()
-                    .log_err();
+                ImmAssociateContextEx(handle, HIMC::default(), IACE_DEFAULT).ok()
             } else {
                 // The IME context is per-thread, so without this check a change in this
                 // window's text input state could commit an IME composition happening in another window.
-                if GetFocus() == handle
+                if !retrying
+                    && GetFocus() == handle
                     && let Some(ctx) = ImeContext::get(handle)
                 {
                     ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, CPS_COMPLETE, 0)
                         .ok()
                         .log_err();
                 }
-                ImmAssociateContextEx(handle, HIMC::default(), 0)
-                    .ok()
-                    .log_err();
+                ImmAssociateContextEx(handle, HIMC::default(), 0).ok()
+            }
+        };
+        let action = if ime_enabled { "attach" } else { "detach" };
+        match result {
+            Ok(()) => {
+                self.state.ime_enabled.set(ime_enabled);
+                self.state.ime_update_failed.set(false);
+                log::info!(target: "orbit_input", "IME {action}: ok (after a failure: {retrying})");
+            }
+            Err(error) => {
+                // This runs every frame: report the first failure, not each retry.
+                if !self.state.ime_update_failed.replace(true) {
+                    log::warn!(target: "orbit_input", "IME {action} failed, retrying: {error}");
+                }
             }
         }
     }
@@ -1276,6 +1296,7 @@ impl WindowsWindowInner {
     fn handle_input_language_changed(&self) -> Option<isize> {
         // A language switch can drop the preedit without ending composition.
         // Don't route subsequent shortcuts to the old IME (Orbit #206).
+        log::info!(target: "orbit_input", "input language changed");
         self.with_input_handler(|input_handler| input_handler.unmark_text());
         unsafe {
             PostMessageW(

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.35] - 2026-12-30
+
 ### Added
 
 - **Conversation width** in Settings → Appearance: **Centered** keeps messages and the message box in a 960px column in the middle of the window, so lines stay short on a wide monitor. **Fill the panel** is the default and works as before (#273).
@@ -20,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, if turning the input method back on for a text field fails, Orbit now tries again instead of leaving the field typing English only. Input-method and clipboard problems are also written to `.orbit-pi\input.log` in your user folder, without anything you type or paste, so they can go in a bug report (#280).
 - With the sandbox on, `cd <project folder> && git push` leaves it without a question, as `git push` alone already did. Agents often write it that way, and a subagent's push was blocked because it has nobody to ask.
 - Logs of failed jobs on the Git page leave out GitHub's clean-up after the error and no longer show raw color codes.
 - The Linux bundle's desktop entry now sets `StartupWMClass=dev.orbit.pi`, so GNOME and KDE can match the running window to the launcher icon instead of showing a separate generic icon.
@@ -4155,7 +4158,7 @@ not asked on every turn.
 - In-transcript find (⌘F) and a full-window image lightbox.
 - Native macOS app bundle, Developer-ID signed and notarizable.
 
-[Unreleased]: https://github.com/imrj05/orbit-pi/compare/v0.2.34...HEAD
+[Unreleased]: https://github.com/imrj05/orbit-pi/compare/v0.2.35...HEAD
 [0.0.1]: https://github.com/imrj05/orbit/releases/tag/v0.0.1
 [0.0.2]: https://github.com/imrj05/orbit/releases/tag/v0.0.2
 [0.0.3]: https://github.com/imrj05/orbit/releases/tag/v0.0.3
@@ -4210,3 +4213,4 @@ not asked on every turn.
 [0.2.32]: https://github.com/imrj05/orbit/releases/tag/v0.2.32
 [0.2.33]: https://github.com/imrj05/orbit/releases/tag/v0.2.33
 [0.2.34]: https://github.com/imrj05/orbit-pi/releases/tag/v0.2.34
+[0.2.35]: https://github.com/imrj05/orbit-pi/releases/tag/v0.2.35
