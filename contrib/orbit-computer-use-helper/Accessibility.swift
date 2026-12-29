@@ -1,6 +1,6 @@
 import AppKit
 import ApplicationServices
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 
 private func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
     var value: CFTypeRef?
