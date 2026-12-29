@@ -1085,8 +1085,15 @@ it was turned on in. The rules are pure (`auto_fix.rs`); `app/auto_fix_ui.rs` re
   on a public pull request. Bots count only when the user allows them. Text from GitHub is quoted
   and labelled as information.
 - **It stops itself.** A problem is sent once (checks and conflicts per commit, comments by id).
-  It pauses after three tries, a stopped run or a failed one. Tries reset after 30 clean minutes,
-  not at once, so a bot that comments on every push still meets the limit.
+  It pauses when the same check, a conflict or bot comments come back after three fixes, and after
+  a stopped or failed run. A person's comments do not count: each is a new request, at a person's
+  pace. Tries reset after 30 clean minutes, not at once, so a bot that comments on every push
+  still meets the limit.
+- **Sent is not solved.** Only a new commit answers a fix (2026-12-28). When the agent finishes
+  and none shows within a minute, the state is "Needs you" and the person is told once; the
+  watch stays on, so their own push carries on from there. Each sent problem keeps its outcome in
+  the file, so a restart or a later fix for the same commit does not lose one. A fix cut off by
+  quitting asks after 30 minutes.
 
 **Rationale:** polling through `gh` needs no server, webhook or token of Orbit's own, and works on
 all three platforms.
@@ -1097,6 +1104,10 @@ all three platforms.
   send the same fix.
 - The instructions not to merge, rebase, force-push or answer comments are in the prompt, not
   enforced: what the agent may run is the access mode's job.
+- The prompt asks for `git fetch` and `git push` as commands of their own, because the sandbox (D36)
+  lets only those out unasked and a subagent has nobody to ask. It also rules out writing to the
+  branch through an API or a connector: MCP servers are not confined, so in the first live run a
+  blocked push became a commit made on GitHub, and the folder no longer matched the branch.
 
 ### D36 — The sandbox confines each command, from inside the guard
 
@@ -1124,7 +1135,9 @@ reaches the network only through a proxy that asks. Design and later stages:
   chat, or always (`~/.orbit-pi/sandbox-allow.json`, `approvals.js`). Leaving is never remembered.
 - **Everyday git leaves without a question** (`plain-git.js`), because most pushes need the person's
   keys and asked each time. It is a list of known commands and options, so forced or deleting pushes,
-  `-c` and joined programs still ask. The remote must be in git's config: git also reads
+  `-c` and joined programs still ask. One `cd` in front is accepted when it names, in full, the
+  folder the command already runs in (2026-12-28): agents write it by habit, and a subagent has
+  nobody to ask. The remote must be in git's config: git also reads
   `.git/remotes`, which a sandboxed command can write. The access mode still decides about the
   command itself. The cost: the project's git hooks then run outside, with whatever scripts they call.
 - **What would run later, outside, stays read-only:** git hooks and config, and `.pi`. Commits and
@@ -1203,9 +1216,14 @@ Navigation, controls and tool rows use embedded Hugeicons Stroke Rounded SVGs
   above the composer, once per pull request. While it is on, session details shows its state and
   switch under the pull request, and failed checks (with the end of their logs), review comments
   and merge conflicts go to the chat's agent as one prompt, on screen, parked or closed. Failures
-  wait for the other checks to finish, at most 30 minutes. It ends when the pull request is merged
+  wait for the other checks to finish, at most 30 minutes; new comments wait for one reading that
+  finds no more. Logs are cleaned and end before GitHub's own clean-up, since GitHub often sends the whole
+  job. A retry tells the agent so. The state says when the chat waits for an answer, and why GitHub
+  could not be read. It ends when the pull request is merged
   or closed. Settings → Privacy → GitHub holds the offer and the review-bot switch. Left out:
-  SSH sessions, GitLab and GitHub Enterprise. Not yet exercised end to end on a live pull request.
+  SSH sessions, GitLab and GitHub Enterprise. Exercised live on macOS (2026-12-28) with a failed
+  check, from the offer to a green check, also after a restart with the chat closed; comments, merge
+  conflicts and "Needs you" only in tests so far.
 - **Session details.** Every line, headings and identifiers included, is `TextSize::Reading` (14px),
   the size of the messages beside it; weight and ink tell a heading from a value. Its leading edge
   drags (280 to 720px, saved as `details_width`); undragged, the width follows the UI font, and the

@@ -7,6 +7,7 @@ use super::*;
 use crate::auto_fix::{Comment, Pause, Problem, Snapshot};
 use crate::git::Push;
 use crate::theme::{Theme, ThemeId};
+use crate::toast::ToastKind;
 use std::os::unix::fs::PermissionsExt as _;
 
 const URL: &str = "https://github.com/o/r/pull/7";
@@ -133,6 +134,7 @@ fn turn_on(app: &Entity<OrbitApp>, cx: &mut gpui::VisualTestContext) {
 fn reading(head: &str, branch: &str) -> Reading {
     let comment = Problem::Comment(Comment {
         id: format!("c-{head}"),
+        bot: false,
         place: "a.rs:1".into(),
         said: vec![("ann".into(), "Rename this".into())],
     });
@@ -233,19 +235,119 @@ fn a_fix_goes_to_the_open_chat_and_leaves_the_draft(cx: &mut gpui::TestAppContex
     app.read_with(cx, |app, cx| {
         assert!(app.is_running());
         assert_eq!(app.input.read(cx).text(), "half a thought");
-        assert_eq!(app.auto_fix.store.pulls[URL].tries, 1);
+        assert_eq!(app.auto_fix.store.pulls[URL].attempt, 1);
     });
 
-    // Done: read again, and the comment that was sent is no longer news.
+    // Done: GitHub gets a moment to show the push.
+    finish(&app, cx);
+    assert_eq!(state(&app, cx), Some(State::Reading));
+    apply(&app, reading("one", "feat"), cx);
+    assert_eq!(state(&app, cx), Some(State::NoPush));
+    // The push answers the comment, which stays until someone resolves it.
+    let mut pushed = reading("one", "feat");
+    pushed.now.head = "two".into();
+    apply(&app, pushed, cx);
+    assert_eq!(state(&app, cx), Some(State::Clean));
+}
+
+/// The open chat's agent finishes what it was sent.
+fn finish(app: &Entity<OrbitApp>, cx: &mut gpui::VisualTestContext) {
     app.update(cx, |app, cx| {
         app.busy = false;
         app.transcript.abandon_reply();
         app.execution = SessionExecution::from_status(SessionStatus::Completed);
         app.tick_auto_fix(cx);
     });
-    assert_eq!(state(&app, cx), Some(State::Reading));
+}
+
+#[gpui::test]
+fn a_fix_that_pushes_nothing_asks_for_you_once(cx: &mut gpui::TestAppContext) {
+    let fake = FakePi::new();
+    let (app, cx) = open(&fake, cx);
+    turn_on(&app, cx);
     apply(&app, reading("one", "feat"), cx);
+    finish(&app, cx);
+    app.update(cx, |app, _| app.auto_fix.let_push_show(URL));
+    for _ in 0..2 {
+        apply(&app, reading("one", "feat"), cx);
+        assert_eq!(state(&app, cx), Some(State::NeedsYou));
+        app.read_with(cx, |app, _| {
+            let toast = app.toasts.items().last().expect("the person is told");
+            // The same toast again would raise its revision.
+            assert_eq!((toast.kind, toast.revision), (ToastKind::Warning, 0));
+        });
+        // Losing GitHub for a moment is no reason to tell them again.
+        app.update(cx, |app, cx| app.apply_auto_fix(URL, Err("offline".into()), 0, cx));
+    }
+    assert_eq!(paused(&app, cx), None, "a push of your own carries on");
+    let mut pushed = reading("one", "feat");
+    pushed.now.head = "two".into();
+    apply(&app, pushed, cx);
     assert_eq!(state(&app, cx), Some(State::Clean));
+}
+
+/// The warnings about the fix on screen.
+fn warnings(app: &Entity<OrbitApp>, cx: &mut gpui::VisualTestContext) -> usize {
+    app.read_with(cx, |app, _| {
+        let warnings = app.toasts.items().iter().filter(|toast| toast.kind == ToastKind::Warning);
+        warnings.map(|toast| toast.revision as usize + 1).sum()
+    })
+}
+
+#[gpui::test]
+fn a_fix_that_pushed_nothing_is_remembered_after_a_restart(cx: &mut gpui::TestAppContext) {
+    let fake = FakePi::new();
+    let (app, cx) = open(&fake, cx);
+    turn_on(&app, cx);
+    apply(&app, reading("one", "feat"), cx);
+    finish(&app, cx);
+    // Quit before a push had time to show, so nobody was told.
+    let reopen = |cx: &mut gpui::VisualTestContext| {
+        app.update(cx, |app, cx| {
+            app.auto_fix.reopen();
+            app.tick_auto_fix(cx);
+        });
+        apply(&app, reading("one", "feat"), cx);
+        assert_eq!(state(&app, cx), Some(State::NeedsYou));
+        assert_eq!(warnings(&app, cx), 1, "once, however often Orbit is opened");
+    };
+    reopen(cx);
+    reopen(cx);
+}
+
+#[gpui::test]
+fn a_fix_cut_off_by_quitting_asks_for_you_after_a_while(cx: &mut gpui::TestAppContext) {
+    let fake = FakePi::new();
+    let (app, cx) = open(&fake, cx);
+    turn_on(&app, cx);
+    apply(&app, reading("one", "feat"), cx);
+    app.update(cx, |app, cx| {
+        app.auto_fix.reopen();
+        app.tick_auto_fix(cx);
+    });
+    apply(&app, reading("one", "feat"), cx);
+    assert_eq!(state(&app, cx), Some(State::NoPush), "another Orbit may be at work on it");
+    app.update(cx, |app, _| app.auto_fix.let_it_stand(URL));
+    for _ in 0..2 {
+        apply(&app, reading("one", "feat"), cx);
+        assert_eq!(state(&app, cx), Some(State::NeedsYou));
+        assert_eq!(warnings(&app, cx), 1);
+    }
+}
+
+#[gpui::test]
+fn new_comments_wait_for_one_quiet_reading(cx: &mut gpui::TestAppContext) {
+    let fake = FakePi::new();
+    let (app, cx) = open(&fake, cx);
+    turn_on(&app, cx);
+    let mut quiet = reading("one", "feat");
+    quiet.now.problems.clear();
+    apply(&app, quiet, cx);
+    assert_eq!(state(&app, cx), Some(State::Clean));
+    apply(&app, reading("one", "feat"), cx);
+    assert_eq!(state(&app, cx), Some(State::Comments));
+    apply(&app, reading("one", "feat"), cx);
+    assert_eq!(state(&app, cx), Some(State::Fixing));
 }
 
 #[gpui::test]
@@ -272,7 +374,7 @@ fn stopping_a_fix_pauses_and_turning_it_on_starts_over(cx: &mut gpui::TestAppCon
     assert!(cx.debug_bounds("sess-auto-fix").is_some());
     click("sess-auto-fix-switch", cx);
     assert_eq!(paused(&app, cx), None);
-    app.read_with(cx, |app, _| assert_eq!(app.auto_fix.store.pulls[URL].tries, 0));
+    app.read_with(cx, |app, _| assert_eq!(app.auto_fix.store.pulls[URL].attempt, 0));
     click("sess-auto-fix-switch", cx);
     app.read_with(cx, |app, _| assert!(!app.auto_fix.store.pulls[URL].on));
 }

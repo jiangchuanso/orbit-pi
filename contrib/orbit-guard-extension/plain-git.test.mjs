@@ -60,6 +60,29 @@ test("anything else is not", () => {
   assert.equal(parseGit(7), null);
 });
 
+test("a cd to the folder it runs in changes nothing", () => {
+  const repo = repository("a b", { origin: "git@github.com:a/b.git" });
+  const link = path.join(base, "link");
+  fs.symlinkSync(repo, link);
+  const plain = (command, cwd = repo) => isPlainGit(command, cwd, env);
+  assert.equal(plain(`cd "${repo}" && git push origin x`), true);
+  assert.equal(plain(`cd '${repo}/' && git add -A && git commit -m x && git push`), true);
+  assert.equal(plain(`cd "${link}" && git push`, link), true, "the name the session has for it");
+  assert.equal(plain(`cd "${repo}" && git push`, link), true, "or where that really is");
+  assert.equal(parseGit(`cd "${repo}" && git status`, repo)?.network, false);
+  for (const command of [
+    // Another folder, or one that could become another.
+    `cd "${base}" && git push`, `cd "${link}" && git push`, `cd "${repo}/.." && git push`, `cd "${repo}/../a b" && git push`, `cd "${repo}/.git" && git push`,
+    "cd . && git push", "cd && git push", "cd - && git push", "cd / && git push", "cd ~ && git push", "cd $PWD && git push", "cd '' && git push",
+    // More than one plain `cd`, first.
+    `cd -P "${repo}" && git push`, `cd "${repo}" x && git push`, `cd "${repo}" && cd "${repo}" && git push`, `git push && cd "${repo}"`,
+    `cd "${repo}"`, `cd "${repo}" &&`, `cd "${repo}"; git push`, `cd "${repo}" || git push`, `pushd "${repo}" && git push`,
+    // And what follows it is judged as before.
+    `cd "${repo}" && ls`, `cd "${repo}" && git push --force`, `cd "${repo}" && git push evil`, `cd "${repo}" && git push 2>&1`,
+  ]) assert.equal(plain(command), false, command);
+  assert.equal(parseGit(`cd "${repo}" && git push`), null, "no folder to compare with");
+});
+
 test("only a remote in git's config will do", () => {
   const plain = (cwd, command) => isPlainGit(command, cwd, env);
   const repo = repository("ok", { origin: "git@github.com:a/b.git", up: "https://github.com/a/b" });

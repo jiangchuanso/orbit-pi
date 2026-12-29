@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use super::remote_ui::LocalPi;
 use super::*;
-use crate::auto_fix::{self, Pause, Problem, Snapshot, Step, Store, Watch};
+use crate::auto_fix::{self, Fate, Pause, Problem, Settled, Snapshot, Step, Store, Watch};
 use crate::gh::{self, GhPull};
 use crate::git::Push;
 use crate::theme::tokens::{DynamicSpacing, IconSize, TextSize};
@@ -33,6 +33,9 @@ const CLEAN: Duration = Duration::from_secs(30 * 60);
 /// How often a pushed branch is asked for a pull request, a minute apart: it
 /// is usually opened right after the push.
 const LOOKUPS: u32 = 10;
+/// GitHub has this long to show a push once the agent is done. Without one, the
+/// agent decided against it or could not, and the person has to look.
+const PUSH_SHOWS: Duration = Duration::from_secs(60);
 /// A session has this long to load in the background.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -78,6 +81,11 @@ struct Check {
     clean: Option<Instant>,
     /// Conversations left out because only bots take part.
     bots: usize,
+    /// When the last fix sent from this window finished, until a push
+    /// answers it.
+    fixed: Option<Instant>,
+    /// Why GitHub could not be read.
+    error: Option<String>,
     state: State,
 }
 
@@ -86,8 +94,12 @@ pub(super) enum State {
     Reading,
     Unreadable,
     Checks { failing: bool },
+    /// A reviewer may still be adding comments.
+    Comments,
     Clean,
     NoPush,
+    /// The agent finished a fix without pushing: only the person can go on.
+    NeedsYou,
     /// An agent is working in this folder, or the chat is not ready.
     Busy,
     OtherBranch,
@@ -144,6 +156,26 @@ impl AutoFix {
         self.checks.get(url).map(|check| check.state)
     }
 
+    /// As if the last fix had finished long enough ago for a push to show.
+    #[cfg(all(test, unix))]
+    pub(super) fn let_push_show(&mut self, url: &str) {
+        let check = self.checks.get_mut(url).unwrap();
+        check.fixed = check.fixed.and_then(|at| at.checked_sub(PUSH_SHOWS));
+    }
+
+    /// As if Orbit had been quit and opened again: only the store is left.
+    #[cfg(all(test, unix))]
+    pub(super) fn reopen(&mut self) {
+        self.checks.clear();
+    }
+
+    /// As if nothing had moved on GitHub for as long as it is waited for.
+    #[cfg(all(test, unix))]
+    pub(super) fn let_it_stand(&mut self, url: &str) {
+        let check = self.checks.get_mut(url).unwrap();
+        check.changed = check.changed.checked_sub(STUCK).unwrap();
+    }
+
     fn watching(&self, url: &str) -> Option<&Watch> {
         self.store
             .pulls
@@ -161,6 +193,8 @@ impl Check {
             changed: now,
             clean: None,
             bots: 0,
+            fixed: None,
+            error: None,
             state: State::Reading,
         }
     }
@@ -448,17 +482,21 @@ impl OrbitApp {
         if pause == Pause::Stopped {
             return;
         }
-        let title = tr!("auto_fix.pull", number = watch.number);
         let body = [Some(paused_text(pause)), detail]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("\n");
+        self.warn_auto_fix(&watch, &body, cx);
+    }
+
+    fn warn_auto_fix(&mut self, watch: &Watch, body: &str, cx: &App) {
+        let title = tr!("auto_fix.pull", number = watch.number);
         self.post_notification(
             Some(&watch.session),
             Some(&title),
             &tr!("auto_fix.title"),
-            &body,
+            body,
             ToastKind::Warning,
             cx,
         );
@@ -518,11 +556,19 @@ impl OrbitApp {
             Err(error) => {
                 eprintln!("orbit: auto-fix could not read {url}: {error}");
                 check.state = State::Unreadable;
+                check.error = Some(error);
                 check.next = at + SLOW;
                 return;
             }
         };
+        check.error = None;
         let now = reading.now;
+        // The first reading has nothing to compare with: what is there may
+        // have been there for days.
+        let comments = check.seen.as_ref().is_none_or(|seen| now.comments_settled(seen));
+        if check.seen.as_ref().is_some_and(|seen| seen.head != now.head) {
+            check.fixed = None;
+        }
         if check.seen.as_ref() != Some(&now) {
             check.seen = Some(now.clone());
             check.changed = at;
@@ -532,7 +578,7 @@ impl OrbitApp {
         let waited = unmoved >= STUCK;
         let fast = unmoved < RECENT || now.pending && !waited;
         check.next = at + if fast { FAST } else { SLOW };
-        let step = auto_fix::next(&watch, &now, waited);
+        let step = auto_fix::next(&watch, &now, Settled { checks: waited, comments });
         if step != Step::Clean {
             check.clean = None;
         }
@@ -550,15 +596,37 @@ impl OrbitApp {
                 });
             }
             Step::Checks { failing } => check.state = State::Checks { failing },
-            Step::NoPush => check.state = State::NoPush,
+            Step::Comments => check.state = State::Comments,
+            Step::NoPush => {
+                let ended = watch.fates(&now).any(|fate| fate != Fate::Running)
+                    && check.fixed.is_none_or(|fixed| fixed.elapsed() >= PUSH_SHOWS);
+                // One not seen to end may be another Orbit's, still at work,
+                // or was cut off when Orbit was quit. After a while, ask.
+                if !ended && !waited {
+                    check.state = State::NoPush;
+                    return;
+                }
+                check.state = State::NeedsYou;
+                let news = |fate| fate == Fate::Ended || waited && fate == Fate::Running;
+                if watch.fates(&now).any(news) {
+                    let key = url.to_string();
+                    self.edit_auto_fix(move |store| {
+                        if waited {
+                            store.end(&key);
+                        }
+                        store.tell(&key);
+                    });
+                    self.warn_auto_fix(&watch, &tr!("auto_fix.needs_you_reason"), cx);
+                }
+            }
             Step::Clean => {
                 check.state = State::Clean;
                 let since = *check.clean.get_or_insert(at);
-                if watch.tries > 0 && since.elapsed() >= CLEAN {
+                if !watch.repeats.is_empty() && since.elapsed() >= CLEAN {
                     let key = url.to_string();
                     self.edit_auto_fix(move |store| {
                         if let Some(watch) = store.pulls.get_mut(&key) {
-                            watch.tries = 0;
+                            watch.repeats.clear();
                         }
                     });
                 }
@@ -652,12 +720,11 @@ impl OrbitApp {
             }
         };
         self.set_auto_fix_state(url, State::Preparing);
-        let keys: Vec<String> = problems.iter().map(|problem| problem.key(head)).collect();
         let (url, head) = (url.to_string(), head.to_string());
         cx.spawn(async move |this, cx| {
             let prepared = cx
                 .background_spawn({
-                    let (url, head, keys) = (url.clone(), head.clone(), keys.clone());
+                    let (url, head, problems) = (url.clone(), head.clone(), problems.clone());
                     async move {
                         let logs = failed_logs(&watch.workspace, &problems);
                         let woken = match launch {
@@ -673,15 +740,15 @@ impl OrbitApp {
                             None => None,
                         };
                         Ok(Prepared {
-                            text: auto_fix::prompt(&url, &watch.branch, &base, &problems, &logs),
-                            claimed: claim(url, head, keys),
+                            text: auto_fix::prompt(&url, &watch, &base, &problems, &logs),
+                            claimed: claim(url, head, problems),
                             woken,
                         })
                     }
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.send_auto_fix(&url, &head, keys, prepared, cx)
+                app.send_auto_fix(&url, &head, problems, prepared, cx)
             });
         })
         .detach();
@@ -691,7 +758,7 @@ impl OrbitApp {
         &mut self,
         url: &str,
         head: &str,
-        keys: Vec<String>,
+        problems: Vec<Problem>,
         prepared: Result<Prepared, String>,
         cx: &mut Context<Self>,
     ) {
@@ -715,7 +782,7 @@ impl OrbitApp {
             return;
         }
         // The file has it already.
-        let taken = self.auto_fix.store.claim(url, head, &keys);
+        let taken = self.auto_fix.store.claim(url, head, &problems);
         self.auto_fix.edits += 1;
         let watch = self.auto_fix.watching(url).cloned();
         let sent = taken
@@ -733,8 +800,8 @@ impl OrbitApp {
             check.state = State::Reading;
             check.next = Instant::now() + FAST;
         }
-        let key = url.to_string();
-        self.edit_auto_fix(move |store| store.give_back(&key, &keys));
+        let (key, head) = (url.to_string(), head.to_string());
+        self.edit_auto_fix(move |store| store.give_back(&key, &head, &problems));
     }
 
     /// Send `text` to the watch's chat, wherever that is now.
@@ -776,13 +843,13 @@ impl OrbitApp {
             .is_some_and(|parked| parked.prompt(body, &text))
     }
 
-    /// Whether the chat finished the fix it was sent, and how.
-    fn settle_auto_fix(&mut self, url: &str, watch: &Watch, cx: &mut Context<Self>) {
-        let status = if self.current_session_path.as_ref() == Some(&watch.session) {
-            if self.is_running() {
-                return;
+    /// How the watch's chat stands, wherever it is now.
+    fn auto_fix_chat(&self, watch: &Watch) -> SessionStatus {
+        if self.current_session_path.as_ref() == Some(&watch.session) {
+            match self.execution.status() {
+                status if self.is_running() && !status.is_in_progress() => SessionStatus::Running,
+                status => status,
             }
-            self.execution.status()
         } else if let Some(parked) = self.lives.get(&watch.session) {
             parked.execution.status()
         } else {
@@ -790,7 +857,12 @@ impl OrbitApp {
                 .get(&watch.session)
                 .copied()
                 .unwrap_or_default()
-        };
+        }
+    }
+
+    /// Whether the chat finished the fix it was sent, and how.
+    fn settle_auto_fix(&mut self, url: &str, watch: &Watch, cx: &mut Context<Self>) {
+        let status = self.auto_fix_chat(watch);
         if status.is_in_progress() {
             return;
         }
@@ -802,8 +874,11 @@ impl OrbitApp {
             _ => {
                 if let Some(check) = self.auto_fix.checks.get_mut(url) {
                     check.state = State::Reading;
+                    check.fixed = Some(Instant::now());
                     check.expect_news(AFTER_PUSH);
                 }
+                let key = url.to_string();
+                self.edit_auto_fix(move |store| store.end(&key));
                 cx.notify();
             }
         }
@@ -925,23 +1000,38 @@ impl OrbitApp {
             return (Some(tr!("auto_fix.paused")), hint);
         }
         let check = self.auto_fix.checks.get(url);
-        let status = match check.map_or(State::Reading, |check| check.state) {
+        let state = check.map_or(State::Reading, |check| check.state);
+        let status = match state {
             State::Reading => tr!("auto_fix.reading"),
             State::Unreadable => tr!("auto_fix.unreadable"),
             State::Checks { failing: false } => tr!("auto_fix.checks"),
             State::Checks { failing: true } => tr!("auto_fix.failing"),
+            State::Comments => tr!("auto_fix.comments"),
             State::Clean => tr!("auto_fix.watching"),
             State::NoPush => tr!("auto_fix.no_push"),
+            State::NeedsYou => tr!("auto_fix.needs_you"),
             State::Busy => tr!("auto_fix.busy"),
             State::OtherBranch => tr!("auto_fix.other_branch", branch = watch.branch),
             State::NoFolder => tr!("auto_fix.no_folder"),
-            State::Preparing | State::Fixing => tr!(
-                "auto_fix.fixing",
-                count = watch.tries.max(1),
-                max = auto_fix::MAX_TRIES
-            ),
+            State::Preparing => tr!("auto_fix.fixing_first"),
+            State::Fixing => match self.auto_fix_chat(watch) {
+                // It goes on only once the person answers.
+                waiting @ (SessionStatus::WaitingApproval | SessionStatus::WaitingInput) => {
+                    waiting.label()
+                }
+                _ if watch.attempt > 1 => tr!(
+                    "auto_fix.fixing",
+                    count = watch.attempt,
+                    max = auto_fix::MAX_TRIES
+                ),
+                _ => tr!("auto_fix.fixing_first"),
+            },
         };
         let mut facts = vec![status.clone()];
+        if state == State::NeedsYou {
+            facts.push(tr!("auto_fix.needs_you_reason"));
+        }
+        facts.extend(check.and_then(|check| check.error.clone()));
         if self.current_session_path.as_ref() != Some(&watch.session) {
             let title = self.sessions.iter().find(|session| session.path == watch.session);
             facts.extend(title.map(|session| tr!("auto_fix.chat", name = session.title)));
@@ -1078,14 +1168,14 @@ fn failed_logs(workspace: &Path, problems: &[Problem]) -> Vec<(String, String)> 
 }
 
 /// Take the problems in the file, where another Orbit would see it.
-fn claim(url: String, head: String, keys: Vec<String>) -> bool {
+fn claim(url: String, head: String, problems: Vec<Problem>) -> bool {
     if cfg!(test) {
         return true;
     }
     crate::small_store::ask(move || {
         let mut taken = false;
         let saved = crate::small_store::update::<Store>(&auto_fix::store_path(), |store| {
-            taken = store.claim(&url, &head, &keys);
+            taken = store.claim(&url, &head, &problems);
             taken
         });
         saved.is_ok() && taken

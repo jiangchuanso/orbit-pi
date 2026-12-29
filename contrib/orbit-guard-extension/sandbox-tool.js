@@ -418,7 +418,7 @@ export function createSandbox(pi, {
     const { command, unsandboxed, write } = input;
     const question = commandQuestion(input);
     // Git that needs no network works inside, unless it signs with a key.
-    const leaves = registered && (broken || unsandboxed === true || parseGit(command)?.network);
+    const leaves = registered && (broken || unsandboxed === true || parseGit(command, cwd)?.network);
     if (!leaves || (write !== undefined && write !== null) || !isPlainGit(command, cwd)) return question;
     return { ...question, plain: { git: command } };
   }

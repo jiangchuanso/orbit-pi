@@ -11,8 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Conversation width** in Settings → Appearance: **Centered** keeps messages and the message box in a 960px column in the middle of the window, so lines stay short on a wide monitor. **Fill the panel** is the default and works as before (#273).
 
+### Changed
+
+- **Auto-fix tells you how a fix ended.** If the agent finishes without pushing, session details shows **Needs you** and you get a notification; before, it could go back to "Watching" as if the comment were solved. It also shows when the chat is waiting for your approval or answer, and why GitHub could not be read.
+- Auto-fix pauses only when the same check, a conflict or bot comments come back after three fixes. New comments from a reviewer no longer use up its tries, and it waits until they stop arriving, so several comments make one fix.
+- Auto-fix gives the agent better information: failed logs end before GitHub's clean-up output, without timestamps or color codes; checks that have no log come with their link; and a retry says that the last fix did not work.
+- With the sandbox on, auto-fix asks the agent to push in the way the sandbox allows without a question. If the push is still blocked, the agent stops and says so instead of changing the branch through a GitHub connector.
+
 ### Fixed
 
+- With the sandbox on, `cd <project folder> && git push` leaves it without a question, as `git push` alone already did. Agents often write it that way, and a subagent's push was blocked because it has nobody to ask.
+- Logs of failed jobs on the Git page leave out GitHub's clean-up after the error and no longer show raw color codes.
 - The Linux bundle's desktop entry now sets `StartupWMClass=dev.orbit.pi`, so GNOME and KDE can match the running window to the launcher icon instead of showing a separate generic icon.
 - On Linux, a malformed D-Bus message from another program can no longer cut Orbit off from desktop services such as notifications and the tray (`zbus` updated for RUSTSEC-2026-0724).
 

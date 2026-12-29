@@ -336,6 +336,7 @@ test("everyday git leaves without a question", async () => {
   // With or without the agent asking for it, and with no reason given.
   await call("bash", { command: "git push -u origin x" });
   await call("bash", { command: "git commit -m x", unsandboxed: true });
+  await call("bash", { command: `cd "${project}" && git push` });
   assert.deepEqual(asked, []);
   for (const entry of ran) {
     assert.ok(!confined(entry), entry.command);
@@ -344,20 +345,22 @@ test("everyday git leaves without a question", async () => {
   }
   await call("bash", { command: "git commit -m x" });
   assert.ok(confined(ran.at(-1)), "what works inside stays inside");
-  for (const command of ["git push --force", "git push && ls", "git push evil"]) {
+  for (const command of ["git push --force", "git push && ls", "git push evil", "cd / && git push"]) {
     await call("bash", { command, unsandboxed: true, reason: "r" });
     assert.match(asked.at(-1).title, /sandbox-exit/, command);
     assert.ok(!("GIT_ALLOW_PROTOCOL" in ran.at(-1).env), "the user read this one");
     await call("bash", { command });
     assert.ok(confined(ran.at(-1)), command);
   }
-  assert.equal(asked.length, 3);
+  assert.equal(asked.length, 4);
   await assert.rejects(call("bash", { command: "git push" }, { mutate: (input) => { input.command = "ls"; input.unsandboxed = true; } }), /Blocked:/);
   await call("bash", { command: "git push" }, { mutate: (input) => { input.command = "git push evil"; } });
   assert.ok(confined(ran.at(-1)), "a changed command is not the one that was checked");
   const child = await session({ hasUI: false });
-  await child.call("bash", { command: "git push" });
-  assert.ok(!confined(ran.at(-1)));
+  for (const command of ["git push", `cd "${project}" && git push`]) {
+    await child.call("bash", { command });
+    assert.ok(!confined(ran.at(-1)), command);
+  }
 });
 
 test("git still asks where every command does, and where a rule says so", async () => {
@@ -375,7 +378,7 @@ test("git still asks where every command does, and where a rule says so", async 
   assert.ok(!confined(ran.at(-1)));
   store("access.json", { mode: "full-access" });
   store("access-rules.json", { rules: [{ scope: "any", target: "exec", pattern: "git push*", action: "deny" }] });
-  for (const more of [{}, { unsandboxed: true, reason: "r" }]) {
+  for (const more of [{}, { unsandboxed: true, reason: "r" }, { command: `cd "${project}" && git push` }]) {
     assert.match((await call("bash", { command: "git push", ...more })).blocked, /^Blocked by an Orbit permission rule/);
   }
 });

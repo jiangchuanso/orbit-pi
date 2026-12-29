@@ -9,6 +9,7 @@
  * config, no sandboxed command can change (`sandbox.js`).
  */
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 
 const words = (text) => new Set(text.split(" "));
 
@@ -91,12 +92,31 @@ function parseOne([program, name, ...rest]) {
 }
 
 /**
- * What `command` is when it is only everyday git: whether it uses the network,
- * and the remotes it names (`null` for git's default). Otherwise `null`.
+ * Whether these words are a `cd` to `cwd`, where the command starts anyway. Agents
+ * often write one first. The text has to be the folder's own full path: a link
+ * or a `..` could lead elsewhere by the time the command runs.
  */
-export function parseGit(command) {
+function staysIn([program, folder, ...rest], cwd) {
+  if (program !== "cd" || !folder?.startsWith("/") || rest.length > 0 || typeof cwd !== "string") return false;
+  const named = folder.replace(/(?<=.)\/+$/, "");
+  if (named === cwd) return true;
+  try {
+    return named === fs.realpathSync.native(cwd);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What `command`, run in `cwd`, is when it is only everyday git: whether it uses
+ * the network, and the remotes it names (`null` for git's default). Otherwise
+ * `null`. It may start with a `cd` to `cwd`.
+ */
+export function parseGit(command, cwd) {
   if (typeof command !== "string") return null;
-  const parsed = split(command.trim())?.map(parseOne);
+  const commands = split(command.trim());
+  if (commands?.length > 1 && staysIn(commands[0], cwd)) commands.shift();
+  const parsed = commands?.map(parseOne);
   if (!parsed || parsed.includes(null)) return null;
   const connecting = parsed.filter((one) => one.network);
   return { network: connecting.length > 0, remotes: connecting.map((one) => one.remote) };
@@ -122,7 +142,7 @@ function configuredRemotes(cwd, env) {
  * where a sandboxed command can put any address.
  */
 export function isPlainGit(command, cwd, env = process.env) {
-  const parsed = parseGit(command);
+  const parsed = parseGit(command, cwd);
   if (!parsed) return false;
   if (!parsed.network) return true;
   try {
